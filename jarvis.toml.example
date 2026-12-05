@@ -1,0 +1,42 @@
+# Copy to jarvis.toml to customize your local jarvisd daemon
+
+[daemon]
+bind_addr = "127.0.0.1:4789"
+db_path = "./data/jarvis.db"
+agents_dir = "./agents"
+log_level = "info"
+
+[guardrails]
+max_event_hops = 3
+default_max_steps = 12
+approval_timeout_secs = 86400
+
+[providers]
+# "openai_compat" or "copilot"
+default = "openai_compat"
+
+[providers.openai_compat]
+base_url = "https://api.openai.com/v1"
+model = "gpt-4o-mini"
+api_key_env = "JARVIS_OPENAI_API_KEY"
+
+[providers.copilot]
+command = "node"
+args = ["./sidecars/copilot-bridge/dist/index.js"]
+model = "gpt-4.1"
+# Set to true to test the sidecar protocol without an active Copilot subscription
+mock_mode = false
+
+[docker]
+enabled = true
+python_image = "jarvis-python-sandbox:latest"
+memory_limit = "512m"
+cpu_limit = "1.0"
+timeout_secs = 60
+
+# External MCP servers launched over stdio on demand
+[[mcp_servers]]
+name = "playwright"
+command = "npx"
+args = ["-y", "@playwright/mcp@latest", "--user-data-dir", "./data/chromium-profile"]
+enabled = true

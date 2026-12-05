@@ -1,0 +1,34 @@
+<#
+.SYNOPSIS
+Starts jarvisd in foreground mode and launches the jarvis-ui Tauri desktop app for local Windows development.
+#>
+$ErrorActionPreference = "Stop"
+$RepoRoot = (Resolve-Path "$PSScriptRoot\..").Path
+Set-Location $RepoRoot
+
+if (-not (Test-Path ".env")) {
+    Copy-Item ".env.example" ".env"
+    Write-Host "Created .env from .env.example — remember to add your API keys."
+}
+if (-not (Test-Path "jarvis.toml")) {
+    Copy-Item "jarvis.toml.example" "jarvis.toml"
+}
+
+Write-Host "Starting jarvisd daemon..."
+$daemon = Start-Process -FilePath "cargo" -ArgumentList "run -p jarvisd -- run --config jarvis.toml" -PassThru -NoNewWindow
+
+try {
+    Start-Sleep -Seconds 2
+    Write-Host "Launching jarvis-ui (Tauri v2 + React)..."
+    Push-Location "apps\jarvis-ui"
+    if (-not (Test-Path "node_modules")) {
+        npm install
+    }
+    npm run tauri dev
+    Pop-Location
+} finally {
+    if ($daemon -and -not $daemon.HasExited) {
+        Write-Host "Stopping jarvisd..."
+        Stop-Process -Id $daemon.Id -Force -ErrorAction SilentlyContinue
+    }
+}

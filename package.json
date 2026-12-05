@@ -1,0 +1,12 @@
+{
+  "name": "jarvis-workspace",
+  "private": true,
+  "workspaces": [
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "npm run dev --workspace=apps/jarvis-ui",
+    "build": "npm run build --workspace=apps/jarvis-ui",
+    "lint": "npm run lint --workspace=apps/jarvis-ui"
+  }
+}

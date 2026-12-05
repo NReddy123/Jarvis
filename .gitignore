@@ -1,0 +1,28 @@
+# Rust
+/target/
+**/target/
+Cargo.lock
+
+# Node / UI / Sidecars
+node_modules/
+**/node_modules/
+dist/
+**/dist/
+*.tsbuildinfo
+
+# Local runtime state & secrets
+.env
+jarvis.toml
+data/
+*.db
+*.db-shm
+*.db-wal
+logs/
+.chromium-profile/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
