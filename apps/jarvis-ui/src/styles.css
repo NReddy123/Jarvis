@@ -927,7 +927,7 @@ select:focus-visible {
 
 .status-text-completed, .status-mcp-connected { color: var(--ok); }
 .status-text-running, .status-mcp-ready { color: #60a5fa; }
-.status-text-waiting_approval, .status-text-waiting_auth, .status-mcp-needs_config { color: var(--warn); }
+.status-text-waiting_approval, .status-text-waiting_input, .status-text-waiting_auth, .status-mcp-needs_config { color: var(--warn); }
 .status-text-canceled { color: #cbd5e1; }
 .status-text-failed { color: var(--err); }
 .status-mcp-disabled { color: var(--text-1); }
@@ -2213,5 +2213,154 @@ select:focus-visible {
     flex-wrap: wrap;
   }
 }
+
+/* ---------------------------------------------------------------------------
+   Interactive Clarifying Question Card, Live Streaming Cursor & Voice Input
+   --------------------------------------------------------------------------- */
+
+.clarification-card {
+  background: var(--bg-2);
+  border: 1px solid rgba(59, 130, 246, 0.55);
+  border-radius: 10px;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.clarification-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.clarification-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.clarification-kicker {
+  color: #93c5fd;
+  font-weight: 650;
+}
+
+.clarification-question {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.45;
+  color: var(--text-0);
+}
+
+.clarification-context {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-1);
+}
+
+.clarification-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.clarification-option-btn {
+  background: var(--bg-1);
+  color: var(--text-0);
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  padding: 8px 14px;
+  min-height: 38px;
+  font-size: 12.5px;
+  font-weight: 600;
+  text-align: left;
+}
+
+.clarification-option-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.clarification-reply-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.clarification-reply-row input[type="text"] {
+  flex: 1;
+  background: var(--bg-0);
+  color: var(--text-0);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 11px;
+  font-size: 13px;
+}
+
+.clarification-remember {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--text-1);
+  cursor: pointer;
+}
+
+.msg-streaming {
+  border-color: rgba(59, 130, 246, 0.5);
+  background: #121822;
+}
+
+.streaming-label {
+  color: #60a5fa;
+  font-weight: 600;
+}
+
+.stream-cursor {
+  display: inline-block;
+  width: 7px;
+  height: 14px;
+  margin-left: 3px;
+  vertical-align: -2px;
+  background: #60a5fa;
+  border-radius: 1px;
+  animation: jarvisBlink 0.9s steps(2, start) infinite;
+}
+
+@keyframes jarvisBlink {
+  0%, 49% { opacity: 1; }
+  50%, 100% { opacity: 0.15; }
+}
+
+.mic-btn.listening {
+  color: #fff;
+  background: rgba(239, 68, 68, 0.28);
+  border-color: var(--err);
+  animation: jarvisMicPulse 1.2s ease-out infinite;
+}
+
+@keyframes jarvisMicPulse {
+  0% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.55); }
+  70% { box-shadow: 0 0 0 7px rgba(239, 68, 68, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0); }
+}
+
+@media (max-width: 767px) {
+  .clarification-option-btn {
+    min-height: 44px;
+    padding: 10px 14px;
+    flex: 1 1 auto;
+  }
+
+  .clarification-reply-row input[type="text"],
+  .clarification-reply-row .btn-primary {
+    min-height: 44px;
+  }
+}
+
 
 

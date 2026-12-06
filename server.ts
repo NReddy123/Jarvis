@@ -1,4 +1,11 @@
-import { GoogleGenAI, Type, type Content, type FunctionDeclaration } from "@google/genai";
+import {
+  GoogleGenAI,
+  Type,
+  type Content,
+  type FunctionCall,
+  type FunctionDeclaration,
+  type Part,
+} from "@google/genai";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import crypto from "node:crypto";
 import express from "express";
@@ -143,12 +150,39 @@ interface RunRecord {
   trigger_source: string;
   dry_run: boolean;
   prompt?: string | null;
-  status: "running" | "waiting_approval" | "waiting_auth" | "completed" | "canceled" | "failed";
+  status:
+    | "running"
+    | "waiting_approval"
+    | "waiting_input"
+    | "waiting_auth"
+    | "completed"
+    | "canceled"
+    | "failed";
   steps_taken: number;
   duration_ms?: number | null;
   error?: string | null;
   started_at: string;
   finished_at?: string | null;
+}
+
+interface ClarificationRecord {
+  id: string;
+  run_id: string;
+  thread_id: string;
+  parent_thread_id?: string | null;
+  parent_run_id?: string | null;
+  correlation_id: string;
+  agent_id: string;
+  agent_name: string;
+  question: string;
+  context?: string | null;
+  options: string[];
+  remember_key?: string | null;
+  status: "pending" | "answered" | "dismissed";
+  answer?: string | null;
+  remembered?: boolean;
+  created_at: string;
+  answered_at?: string | null;
 }
 
 type A2ATaskState =
@@ -755,10 +789,39 @@ const ALL_TOOL_DECLARATIONS: FunctionDeclaration[] = [
       required: ["topic", "payload"],
     },
   },
+  {
+    name: "ask_user_question",
+    description:
+      "Pause the current run (A2A input-required) to ask the user a structured clarifying question directly in the chat window when required details, filters, project codes, or preferences are missing or ambiguous. Once the user answers, the run resumes automatically.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        question: {
+          type: Type.STRING,
+          description: "Clear, concise question for the user (1-2 sentences).",
+        },
+        context: {
+          type: Type.STRING,
+          description: "Optional brief reason explaining what you found so far and why this input is needed.",
+        },
+        options: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+          description: "Optional 2-4 short quick-reply choices the user can tap on mobile.",
+        },
+        remember_key: {
+          type: Type.STRING,
+          description: "Optional short memory key (e.g. default_project_code or pr_filter_mode) if this preference can be saved for future runs.",
+        },
+      },
+      required: ["question"],
+    },
+  },
 ];
 
 function declaredRisk(toolName: string): TrustTier {
   switch (toolName) {
+    case "ask_user_question":
     case "list_agents":
     case "delegate_to_agent":
     case "github_list_recent_prs":
@@ -786,6 +849,7 @@ let agents = loadAgentsFromDisk(AGENTS_DIR);
 const threads = new Map<string, ThreadRecord>();
 const messagesByThread = new Map<string, MessageRecord[]>();
 const approvals = new Map<string, ApprovalRecord>();
+const clarifications = new Map<string, ClarificationRecord>();
 const standingRules = new Map<string, StandingRule>();
 const runs: RunRecord[] = [];
 const events: BusEvent[] = [];
@@ -826,6 +890,7 @@ function schedulePersistState() {
         threads: Array.from(threads.values()),
         messagesByThread: trimmedMessages,
         approvals: Array.from(approvals.values()).slice(0, 80),
+        clarifications: Array.from(clarifications.values()).slice(0, 80),
         standingRules: Array.from(standingRules.values()),
         memoryEntries: memoryEntries.slice(0, 120),
       };
@@ -844,6 +909,7 @@ function hydratePersistedState() {
       threads?: ThreadRecord[];
       messagesByThread?: Record<string, MessageRecord[]>;
       approvals?: ApprovalRecord[];
+      clarifications?: ClarificationRecord[];
       standingRules?: StandingRule[];
       memoryEntries?: MemoryEntry[];
     };
@@ -859,6 +925,9 @@ function hydratePersistedState() {
     }
     for (const ap of parsed.approvals ?? []) {
       if (ap && ap.id) approvals.set(ap.id, ap);
+    }
+    for (const cl of parsed.clarifications ?? []) {
+      if (cl && cl.id) clarifications.set(cl.id, cl);
     }
     for (const rule of parsed.standingRules ?? []) {
       if (rule && rule.id && Date.parse(rule.expires_at) > Date.now()) {
@@ -1152,8 +1221,21 @@ function evaluatePolicy(agent: AgentDefinition, toolName: string): PolicyDecisio
 function toolSpecsForAgent(agent: AgentDefinition): FunctionDeclaration[] {
   if (!agent.meta.tools.length) return ALL_TOOL_DECLARATIONS;
   return ALL_TOOL_DECLARATIONS.filter(
-    (spec) => spec.name && (agent.meta.tools.includes(spec.name) || agent.meta.tools.includes("*"))
+    (spec) =>
+      spec.name &&
+      (spec.name === "ask_user_question" ||
+        agent.meta.tools.includes(spec.name) ||
+        agent.meta.tools.includes("*"))
   );
+}
+
+function broadcastWsFrame(evt: BusEvent) {
+  const serialized = JSON.stringify(evt);
+  for (const client of wsClients) {
+    if (client.readyState === WebSocket.OPEN) {
+      client.send(serialized);
+    }
+  }
 }
 
 function publishEvent(
@@ -1179,12 +1261,7 @@ function publishEvent(
   events.unshift(evt);
   if (events.length > 250) events.length = 250;
 
-  const serialized = JSON.stringify(evt);
-  for (const client of wsClients) {
-    if (client.readyState === WebSocket.OPEN) {
-      client.send(serialized);
-    }
-  }
+  broadcastWsFrame(evt);
   return evt;
 }
 
@@ -2058,6 +2135,14 @@ async function executeTool(
           reason: ap.reason,
           tool_args: ap.tool_args,
         }));
+      const childPendingClarifications = Array.from(clarifications.values())
+        .filter((cl) => cl.run_id === childRun.id && cl.status === "pending")
+        .map((cl) => ({
+          id: cl.id,
+          question: cl.question,
+          context: cl.context,
+          options: cl.options,
+        }));
 
       return {
         data: {
@@ -2073,6 +2158,8 @@ async function executeTool(
           duration_ms: childRun.duration_ms,
           tools_used: toolsUsed,
           pending_approvals: childPendingApprovals,
+          pending_clarifications: childPendingClarifications,
+          waiting_for_user_input: childPendingClarifications.length > 0,
           response:
             assistantReplies.join("\n\n").trim() ||
             childRun.error ||
@@ -2155,7 +2242,8 @@ function buildSystemInstruction(agent: AgentDefinition, dryRun: boolean): string
     "## Execution Guidelines & Vision Policy",
     "- Follow your runbook step-by-step using the provided function tools.",
     "- You have native **Multimodal Vision**: whenever the user attaches or pastes a screenshot, or `playwright_screenshot` captures one, inspect all visible UI elements, form fields, filled/blank values, warnings, error messages, diffs, or logs.",
-    "- If a screenshot shows missing, ambiguous, or required fields (such as unlogged hours, blank project codes, unclear selections, or warning banners), clearly summarize what you see and ask the user targeted clarifying questions BEFORE proposing or submitting any form.",
+    "- If a screenshot shows missing, ambiguous, or required fields (such as unlogged hours, blank project codes, unclear selections, or warning banners), or if a task is genuinely ambiguous (e.g. which repo, project code, or PR filter to use), call the `ask_user_question` tool with 2-4 concise tap options so an interactive question card appears right in chat. Do NOT ask unnecessary questions when defaults or context already make the user's intent clear.",
+    "- If a delegated specialist returns `waiting_for_user_input: true` with `pending_clarifications`, briefly let the user know the interactive question card is ready below so they can reply in one tap without repeating the entire form.",
     "- **Strict Truthfulness**: NEVER claim a form was submitted, an external message was delivered, or a browser mutation succeeded unless the tool output explicitly returns `submitted: true`, `delivered: true`, or `executed: true`. If a tool returns `browser_mcp_connected: false` or `submitted: false`, honestly report that it was NOT executed and explain what is required.",
     "- Keep responses concise, structured, and actionable for the control-plane chat UI.",
     "- When calling a gated tool (e.g. teams_post_message or playwright_submit_form), call the tool directly so the Jarvis Policy Evaluator can pause it in the Approval Queue (or simulate it in Dry-Run mode).",
@@ -2351,6 +2439,20 @@ async function executeRun(
     const contents: Content[] = buildConversationContents(threadId);
     const maxSteps = Math.max(1, agent.meta.max_steps || 8);
 
+    const emitStreamFrame = (fullText: string, delta: string, done: boolean, clear = false) => {
+      broadcastWsFrame({
+        id: crypto.randomUUID(),
+        topic: `thread.${threadId}.stream`,
+        kind: "assistant_stream_delta",
+        agent_id: agent.meta.id,
+        thread_id: threadId,
+        run_id: run.id,
+        correlation,
+        payload: { delta, full_text: fullText, done, clear },
+        created_at: nowIso(),
+      });
+    };
+
     for (let step = 1; step <= maxSteps; step++) {
       if (controller.signal.aborted) {
         throw controller.signal.reason instanceof Error
@@ -2359,8 +2461,8 @@ async function executeRun(
       }
       run.steps_taken = step;
 
-      const response = await raceWithAbort(
-        ai.models.generateContent({
+      const stream = await raceWithAbort(
+        ai.models.generateContentStream({
           model: GEMINI_MODEL,
           contents,
           config: {
@@ -2371,19 +2473,146 @@ async function executeRun(
         controller.signal
       );
 
+      let streamedText = "";
+      let lastBroadcastMs = 0;
+      const rawParts: Part[] = [];
+      const functionCalls: FunctionCall[] = [];
+      const iterator = stream[Symbol.asyncIterator]();
+
+      while (true) {
+        if (controller.signal.aborted) {
+          throw controller.signal.reason instanceof Error
+            ? controller.signal.reason
+            : new RunCanceledError();
+        }
+        const nextItem = await raceWithAbort(iterator.next(), controller.signal);
+        if (nextItem.done) break;
+        const chunk = nextItem.value;
+
+        const chunkParts = chunk.candidates?.[0]?.content?.parts;
+        if (Array.isArray(chunkParts) && chunkParts.length > 0) {
+          for (const p of chunkParts) {
+            rawParts.push(p);
+          }
+        }
+        if (Array.isArray(chunk.functionCalls) && chunk.functionCalls.length > 0) {
+          for (const fc of chunk.functionCalls) {
+            functionCalls.push(fc);
+          }
+        }
+        const deltaText = typeof chunk.text === "string" ? chunk.text : "";
+        if (deltaText) {
+          streamedText += deltaText;
+          const now = Date.now();
+          if (now - lastBroadcastMs >= 45) {
+            lastBroadcastMs = now;
+            emitStreamFrame(dryRun ? `[DRY RUN] ${streamedText}` : streamedText, deltaText, false);
+          }
+        }
+      }
+
       if (controller.signal.aborted) {
         throw controller.signal.reason instanceof Error
           ? controller.signal.reason
           : new RunCanceledError();
       }
 
-      const modelContent = response.candidates?.[0]?.content;
-      const functionCalls = response.functionCalls;
+      const modelContent: Content | undefined =
+        rawParts.length > 0 ? { role: "model", parts: rawParts } : undefined;
 
-      if (functionCalls && functionCalls.length > 0 && modelContent) {
+      if (functionCalls.length > 0 && modelContent) {
+        if (streamedText) {
+          emitStreamFrame("", "", true, true);
+        }
         contents.push(modelContent);
 
-        // First check if any tool call requires human approval in live mode
+        // Handle interactive user clarification tool (`ask_user_question` -> A2A input-required)
+        const questionCall = functionCalls.find((fc) => fc.name === "ask_user_question");
+        if (questionCall) {
+          const qArgs = (questionCall.args ?? {}) as {
+            question?: string;
+            context?: string;
+            options?: unknown;
+            remember_key?: string;
+          };
+          const questionText =
+            String(qArgs.question ?? "").trim() || "Could you clarify how you would like me to proceed?";
+          const contextText = qArgs.context ? String(qArgs.context).trim() : null;
+          const optionsList = Array.isArray(qArgs.options)
+            ? qArgs.options
+                .map((o) => String(o ?? "").trim())
+                .filter(Boolean)
+                .slice(0, 5)
+            : [];
+          const rememberKey = qArgs.remember_key ? String(qArgs.remember_key).trim() : null;
+
+          const clarification: ClarificationRecord = {
+            id: crypto.randomUUID(),
+            run_id: run.id,
+            thread_id: threadId,
+            parent_thread_id: opts?.parentThreadId ?? null,
+            parent_run_id: opts?.parentRunId ?? null,
+            correlation_id: correlation.correlation_id,
+            agent_id: agent.meta.id,
+            agent_name: agent.meta.name,
+            question: questionText,
+            context: contextText,
+            options: optionsList,
+            remember_key: rememberKey,
+            status: "pending",
+            answer: null,
+            remembered: false,
+            created_at: nowIso(),
+            answered_at: null,
+          };
+          clarifications.set(clarification.id, clarification);
+          schedulePersistState();
+
+          run.status = "waiting_input";
+          run.duration_ms = Date.now() - startedMs;
+
+          if (opts?.a2aTask) {
+            opts.a2aTask.state = "input-required";
+            opts.a2aTask.status_message = questionText;
+            opts.a2aTask.steps.push({
+              id: crypto.randomUUID(),
+              label: `Waiting for input: ${questionText.slice(0, 56)}`,
+              status: "waiting",
+              tool_name: "ask_user_question",
+              started_at: nowIso(),
+              finished_at: null,
+            });
+            emitA2ATaskUpdate(opts.a2aTask, correlation);
+          }
+
+          const qNotice = appendMessage(
+            threadId,
+            "assistant",
+            `${contextText ? `${contextText}\n\n` : ""}**Question:** ${questionText}`
+          );
+
+          publishEvent(
+            `clarification.${clarification.id}`,
+            "clarification_requested",
+            agent.meta.id,
+            opts?.parentThreadId ?? threadId,
+            run.id,
+            correlation,
+            { clarification }
+          );
+          publishEvent(
+            `thread.${threadId}.message`,
+            "message_posted",
+            agent.meta.id,
+            threadId,
+            run.id,
+            correlation,
+            { message: qNotice }
+          );
+          return run;
+        }
+
+        // Next check if any tool call requires human approval in live mode
         const gatedCall = !dryRun
           ? functionCalls.find((fc) => {
               const pol = evaluatePolicy(agent, fc.name ?? "unknown_tool");
@@ -2599,8 +2828,9 @@ async function executeRun(
         continue;
       }
 
-      const finalText = (response.text ?? "").trim() || "(Agent completed with no text output.)";
+      const finalText = streamedText.trim() || "(Agent completed with no text output.)";
       const prefix = dryRun ? "[DRY RUN] " : "";
+      emitStreamFrame(`${prefix}${finalText}`, "", true, true);
       const assistantMsg = appendMessage(threadId, "assistant", `${prefix}${finalText}`);
       run.status = "completed";
       run.duration_ms = Date.now() - startedMs;
@@ -2634,6 +2864,7 @@ async function executeRun(
       return run;
     }
 
+    emitStreamFrame("", "", true, true);
     const budgetMsg = appendMessage(
       threadId,
       "assistant",
@@ -2659,6 +2890,17 @@ async function executeRun(
     );
     return run;
   } catch (err) {
+    broadcastWsFrame({
+      id: crypto.randomUUID(),
+      topic: `thread.${threadId}.stream`,
+      kind: "assistant_stream_delta",
+      agent_id: agent.meta.id,
+      thread_id: threadId,
+      run_id: run.id,
+      correlation,
+      payload: { delta: "", full_text: "", done: true, clear: true },
+      created_at: nowIso(),
+    });
     const canceled = isAbortError(err) || controller.signal.aborted;
     const errMsg = err instanceof Error ? err.message : String(err);
 
@@ -3443,6 +3685,184 @@ async function startServer() {
     }
 
     res.json({ ...record, created_rule: createdRule });
+  });
+
+  // Interactive Clarifying Questions (A2A input-required)
+  app.get("/api/clarifications", (req, res) => {
+    const pendingOnly = req.query.pending_only === "true";
+    const list = Array.from(clarifications.values())
+      .filter((c) => (!pendingOnly ? true : c.status === "pending"))
+      .sort((a, b) => b.created_at.localeCompare(a.created_at));
+    res.json(list);
+  });
+
+  app.post("/api/clarifications/:id/answer", async (req, res) => {
+    const record = clarifications.get(req.params.id);
+    if (!record || record.status !== "pending") {
+      res.status(400).json({ error: `clarification \`${req.params.id}\` not found or already answered` });
+      return;
+    }
+
+    const body = (req.body ?? {}) as {
+      answer?: string;
+      remember?: boolean;
+      dismissed?: boolean;
+    };
+    const dismissed = Boolean(body.dismissed);
+    const answerText = String(body.answer ?? "").trim();
+    const remember = Boolean(body.remember) && !dismissed && Boolean(answerText);
+
+    if (!dismissed && !answerText) {
+      res.status(400).json({ error: "`answer` is required unless `dismissed: true`" });
+      return;
+    }
+
+    record.status = dismissed ? "dismissed" : "answered";
+    record.answer = dismissed ? null : answerText;
+    record.remembered = remember;
+    record.answered_at = nowIso();
+    schedulePersistState();
+
+    const correlation: CorrelationContext = {
+      correlation_id: record.correlation_id || crypto.randomUUID(),
+      hop_count: 1,
+      causation_event_id: null,
+    };
+
+    const pausedRun = runs.find((r) => r.id === record.run_id);
+    if (pausedRun && pausedRun.status === "waiting_input") {
+      pausedRun.status = "completed";
+      pausedRun.finished_at = nowIso();
+    }
+
+    let savedMemoryKey: string | null = null;
+    if (remember) {
+      const slug =
+        record.remember_key ||
+        record.question
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, "_")
+          .replace(/^_+|_+$/g, "")
+          .slice(0, 40) ||
+        `pref_${Date.now()}`;
+      savedMemoryKey = slug;
+      await upsertSemanticMemory(
+        record.agent_id,
+        slug,
+        `${record.question} => ${answerText}`
+      );
+      if (record.agent_id !== "jarvis") {
+        await upsertSemanticMemory(
+          "workspace",
+          slug,
+          `[${record.agent_name}] ${record.question} => ${answerText}`
+        );
+      }
+    }
+
+    publishEvent(
+      `clarification.${record.id}`,
+      "clarification_answered",
+      record.agent_id,
+      record.parent_thread_id ?? record.thread_id,
+      record.run_id,
+      correlation,
+      {
+        clarification_id: record.id,
+        status: record.status,
+        answer: record.answer,
+        remembered: remember,
+        memory_key: savedMemoryKey,
+      }
+    );
+
+    const agent = agents.get(record.agent_id);
+    let resumedRun: RunRecord | null = null;
+
+    if (!dismissed && agent) {
+      const replyMsg = appendMessage(
+        record.thread_id,
+        "user",
+        `[Answer to "${record.question}"]: ${answerText}${remember ? " (Saved to memory for future runs)" : ""}`
+      );
+      publishEvent(
+        `thread.${record.thread_id}.message`,
+        "message_posted",
+        record.agent_id,
+        record.thread_id,
+        record.run_id,
+        correlation,
+        { message: replyMsg }
+      );
+
+      // If bubbled into Jarvis chat, mirror the user's answer in Jarvis too
+      const isBubbled = Boolean(
+        record.parent_thread_id && record.parent_thread_id !== record.thread_id
+      );
+      if (isBubbled && record.parent_thread_id) {
+        const mirrorUser = appendMessage(
+          record.parent_thread_id,
+          "user",
+          `Answered **${record.agent_name}**: ${answerText}${remember ? " _(saved to memory)_" : ""}`
+        );
+        publishEvent(
+          `thread.${record.parent_thread_id}.message`,
+          "message_posted",
+          "jarvis",
+          record.parent_thread_id,
+          record.run_id,
+          correlation,
+          { message: mirrorUser }
+        );
+      }
+
+      const beforeCount = (messagesByThread.get(record.thread_id) ?? []).length;
+      const preAllocatedRun = allocateRunRecord(agent, record.thread_id, "clarification_resumed", correlation, {
+        parentRunId: record.run_id,
+        parentThreadId: record.parent_thread_id ?? null,
+        prompt: answerText,
+      });
+      resumedRun = preAllocatedRun;
+
+      void executeRun(agent, record.thread_id, "clarification_resumed", correlation, {
+        parentRunId: record.run_id,
+        parentThreadId: record.parent_thread_id ?? null,
+        prompt: answerText,
+        preAllocatedRun,
+      }).then((finished) => {
+        if (isBubbled && record.parent_thread_id && finished.status === "completed") {
+          const threadMsgs = messagesByThread.get(record.thread_id) ?? [];
+          const latestAssistant = threadMsgs
+            .slice(beforeCount)
+            .filter((m) => m.role === "assistant")
+            .map((m) => m.content)
+            .join("\n\n")
+            .trim();
+          if (latestAssistant) {
+            const syncMsg = appendMessage(
+              record.parent_thread_id,
+              "assistant",
+              `**${record.agent_name}** resumed with your answer:\n\n${latestAssistant}`
+            );
+            publishEvent(
+              `thread.${record.parent_thread_id}.message`,
+              "message_posted",
+              "jarvis",
+              record.parent_thread_id,
+              finished.id,
+              correlation,
+              { message: syncMsg }
+            );
+          }
+        }
+      });
+    }
+
+    res.status(202).json({
+      clarification: record,
+      memory_key: savedMemoryKey,
+      resumed_run: resumedRun,
+    });
   });
 
   // Standing approval rules

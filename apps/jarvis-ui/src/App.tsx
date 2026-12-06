@@ -15,6 +15,7 @@ import type {
   AgentSummary,
   ApprovalRecord,
   BusEvent,
+  ClarificationRecord,
   CorrelationTrace,
   EvaluatorMetrics,
   ImageAttachment,
@@ -57,6 +58,8 @@ export const App: React.FC = () => {
   const [secondaryMessages, setSecondaryMessages] = useState<MessageRecord[]>([]);
 
   const [approvals, setApprovals] = useState<ApprovalRecord[]>([]);
+  const [clarifications, setClarifications] = useState<ClarificationRecord[]>([]);
+  const [streamingByThread, setStreamingByThread] = useState<Record<string, string>>({});
   const [rules, setRules] = useState<StandingRule[]>([]);
   const [events, setEvents] = useState<BusEvent[]>([]);
   const [runs, setRuns] = useState<RunRecord[]>([]);
@@ -103,6 +106,7 @@ export const App: React.FC = () => {
         agentList,
         threadList,
         approvalList,
+        clarificationList,
         ruleList,
         eventList,
         runList,
@@ -116,6 +120,7 @@ export const App: React.FC = () => {
         jarvisClient.listAgents(),
         jarvisClient.listThreads(),
         jarvisClient.listApprovals(false),
+        jarvisClient.listClarifications(false),
         jarvisClient.listStandingRules(),
         jarvisClient.listEvents(),
         jarvisClient.listRuns(),
@@ -129,6 +134,7 @@ export const App: React.FC = () => {
       setAgents(agentList);
       setThreads(threadList);
       setApprovals(approvalList);
+      setClarifications(clarificationList);
       setRules(ruleList);
       setEvents(eventList);
       setRuns(runList);
@@ -192,7 +198,45 @@ export const App: React.FC = () => {
     void refreshAll();
     const disconnect = jarvisClient.connectEventStream(
       (evt) => {
+        if (evt.kind === "assistant_stream_delta") {
+          const tid = evt.thread_id;
+          const payload = evt.payload as {
+            full_text?: string;
+            done?: boolean;
+            clear?: boolean;
+          } | null;
+          if (tid && payload) {
+            setStreamingByThread((prev) => {
+              if (payload.clear || payload.done || !payload.full_text) {
+                if (!(tid in prev)) return prev;
+                const next = { ...prev };
+                delete next[tid];
+                return next;
+              }
+              return { ...prev, [tid]: payload.full_text };
+            });
+          }
+          return;
+        }
+
+        if (
+          evt.thread_id &&
+          (evt.kind === "message_posted" ||
+            evt.kind === "agent_run_completed" ||
+            evt.kind === "agent_run_canceled" ||
+            evt.kind === "agent_run_failed")
+        ) {
+          const tid = evt.thread_id;
+          setStreamingByThread((prev) => {
+            if (!(tid in prev)) return prev;
+            const next = { ...prev };
+            delete next[tid];
+            return next;
+          });
+        }
+
         setEvents((prev) => [evt, ...prev].slice(0, 120));
+
         if (evt.kind === "a2a_task_updated") {
           const payload = evt.payload as { task?: A2ATaskRecord } | null;
           if (payload?.task) {
@@ -204,6 +248,15 @@ export const App: React.FC = () => {
               next[idx] = incoming;
               return next;
             });
+          }
+        } else if (evt.kind === "clarification_requested") {
+          const payload = evt.payload as { clarification?: ClarificationRecord } | null;
+          if (payload?.clarification) {
+            const incoming = payload.clarification;
+            setClarifications((prev) => [
+              incoming,
+              ...prev.filter((c) => c.id !== incoming.id),
+            ]);
           }
         }
         void refreshAll();
@@ -314,6 +367,25 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleAnswerClarification = async (
+    clarificationId: string,
+    payload: { answer?: string; remember?: boolean; dismissed?: boolean }
+  ) => {
+    const resp = await jarvisClient.answerClarification(clarificationId, payload);
+    setClarifications((prev) =>
+      prev.map((c) => (c.id === clarificationId ? resp.clarification : c))
+    );
+    if (resp.resumed_run) {
+      const resumed = resp.resumed_run;
+      setRuns((prev) => [resumed, ...prev.filter((r) => r.id !== resumed.id)]);
+    }
+    void refreshAll();
+    void refreshMessages(selectedThreadId, false);
+    if (splitMode && secondaryThreadId) {
+      void refreshMessages(secondaryThreadId, true);
+    }
+  };
+
   const handleRevokeRule = async (ruleId: string) => {
     await jarvisClient.revokeStandingRule(ruleId);
     await refreshAll();
@@ -364,10 +436,21 @@ export const App: React.FC = () => {
   const secondaryPending = pendingApprovals.filter(
     (a) => a.thread_id === secondaryThreadId || a.parent_thread_id === secondaryThreadId
   );
+  const pendingClarifications = clarifications.filter((c) => c.status === "pending");
+  const primaryClarifications = pendingClarifications.filter(
+    (c) => c.thread_id === selectedThreadId || c.parent_thread_id === selectedThreadId
+  );
+  const secondaryClarifications = pendingClarifications.filter(
+    (c) => c.thread_id === secondaryThreadId || c.parent_thread_id === secondaryThreadId
+  );
   const primaryActiveRun =
     runs.find((r) => r.thread_id === selectedThreadId && r.status === "running") ?? null;
   const secondaryActiveRun =
     runs.find((r) => r.thread_id === secondaryThreadId && r.status === "running") ?? null;
+  const primaryStreamingText = selectedThreadId ? streamingByThread[selectedThreadId] ?? null : null;
+  const secondaryStreamingText = secondaryThreadId
+    ? streamingByThread[secondaryThreadId] ?? null
+    : null;
 
   const showDrawerScrim =
     (isMobile && (sidebarOpen || inspectorOpen)) || (isCompact && !isMobile && inspectorOpen);
@@ -486,6 +569,8 @@ export const App: React.FC = () => {
                 thread={selectedThread}
                 messages={messages}
                 pendingApprovals={primaryPending}
+                pendingClarifications={primaryClarifications}
+                streamingText={primaryStreamingText}
                 sending={sending}
                 activeRun={primaryActiveRun}
                 liveTasks={a2aTasks}
@@ -496,6 +581,7 @@ export const App: React.FC = () => {
                 onSendMessage={handleSendMessage}
                 onTriggerAgent={handleTriggerAgent}
                 onDecideApproval={handleDecideApproval}
+                onAnswerClarification={handleAnswerClarification}
                 onNewChat={handleNewChat}
                 allThreads={threads}
                 onChangeThread={setSelectedThreadId}
@@ -507,6 +593,8 @@ export const App: React.FC = () => {
                   thread={secondaryThread}
                   messages={secondaryMessages}
                   pendingApprovals={secondaryPending}
+                  pendingClarifications={secondaryClarifications}
+                  streamingText={secondaryStreamingText}
                   sending={sending}
                   activeRun={secondaryActiveRun}
                   liveTasks={a2aTasks}
@@ -517,6 +605,7 @@ export const App: React.FC = () => {
                   onSendMessage={handleSendMessage}
                   onTriggerAgent={handleTriggerAgent}
                   onDecideApproval={handleDecideApproval}
+                  onAnswerClarification={handleAnswerClarification}
                   isSecondaryPane
                   allThreads={threads}
                   onChangeThread={setSecondaryThreadId}

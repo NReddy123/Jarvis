@@ -4,20 +4,64 @@ import type {
   A2ATaskRecord,
   ApprovalRecord,
   BusEvent,
+  ClarificationRecord,
   ImageAttachment,
   MessageRecord,
   RunRecord,
   ThreadRecord,
 } from "../types/jarvis";
 import { ApprovalCard } from "./ApprovalCard";
+import { ClarificationCard } from "./ClarificationCard";
 import { LiveActivityCard } from "./LiveActivityCard";
 import { MarkdownBody } from "./MarkdownBody";
 import { ToolStepCard } from "./ToolStepCard";
+
+interface SpeechRecognitionAlternativeLike {
+  transcript: string;
+}
+
+interface SpeechRecognitionResultLike {
+  isFinal: boolean;
+  length: number;
+  [index: number]: SpeechRecognitionAlternativeLike;
+}
+
+interface SpeechRecognitionEventLike {
+  resultIndex: number;
+  results: {
+    length: number;
+    [index: number]: SpeechRecognitionResultLike;
+  };
+}
+
+interface SpeechRecognitionLike {
+  lang: string;
+  interimResults: boolean;
+  continuous: boolean;
+  onresult: ((event: SpeechRecognitionEventLike) => void) | null;
+  onerror: ((event: { error?: string }) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+}
+
+type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
+
+function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
+  if (typeof window === "undefined") return null;
+  const w = window as unknown as {
+    SpeechRecognition?: SpeechRecognitionCtor;
+    webkitSpeechRecognition?: SpeechRecognitionCtor;
+  };
+  return w.SpeechRecognition ?? w.webkitSpeechRecognition ?? null;
+}
 
 interface ThreadChatProps {
   thread: ThreadRecord | null;
   messages: MessageRecord[];
   pendingApprovals: ApprovalRecord[];
+  pendingClarifications?: ClarificationRecord[];
+  streamingText?: string | null;
   sending: boolean;
   activeRun?: RunRecord | null;
   liveTasks?: A2ATaskRecord[];
@@ -33,6 +77,10 @@ interface ThreadChatProps {
   ) => Promise<void>;
   onTriggerAgent: (agentId: string, dryRun?: boolean) => Promise<void>;
   onDecideApproval: (approvalId: string, payload: ApprovalDecisionPayload) => Promise<void>;
+  onAnswerClarification?: (
+    clarificationId: string,
+    payload: { answer?: string; remember?: boolean; dismissed?: boolean }
+  ) => Promise<void>;
   onNewChat?: (agentId: string) => Promise<void>;
   splitMode?: boolean;
   isSecondaryPane?: boolean;
@@ -84,6 +132,8 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
   thread,
   messages,
   pendingApprovals,
+  pendingClarifications = [],
+  streamingText = null,
   sending,
   activeRun = null,
   liveTasks = [],
@@ -94,6 +144,7 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
   onSendMessage,
   onTriggerAgent,
   onDecideApproval,
+  onAnswerClarification,
   onNewChat,
   splitMode = false,
   isSecondaryPane = false,
@@ -108,14 +159,93 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
   const [attachmentError, setAttachmentError] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [lightboxImage, setLightboxImage] = useState<ImageAttachment | null>(null);
+  const [stopArmed, setStopArmed] = useState(false);
+  const [isListening, setIsListening] = useState(false);
 
   const bottomRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const voiceBaseDraftRef = useRef<string>("");
+  const speechSupported = Boolean(getSpeechRecognitionCtor());
   const isBusy = sending || Boolean(activeRun);
+
+  // Brief tap-guard prevents a fast double-tap on Send from immediately canceling the run
+  useEffect(() => {
+    if (!activeRun?.id) {
+      setStopArmed(false);
+      return;
+    }
+    setStopArmed(false);
+    const timer = window.setTimeout(() => setStopArmed(true), 650);
+    return () => window.clearTimeout(timer);
+  }, [activeRun?.id]);
+
+  // Stop voice recognition on unmount or thread switch
+  useEffect(() => {
+    return () => {
+      recognitionRef.current?.stop();
+      recognitionRef.current = null;
+      setIsListening(false);
+    };
+  }, [thread?.id]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages.length, pendingApprovals.length, activeRun?.id, liveTasks.length]);
+  }, [
+    messages.length,
+    pendingApprovals.length,
+    pendingClarifications.length,
+    activeRun?.id,
+    liveTasks.length,
+    streamingText,
+  ]);
+
+  const toggleVoiceInput = () => {
+    const Ctor = getSpeechRecognitionCtor();
+    if (!Ctor) return;
+
+    if (isListening && recognitionRef.current) {
+      recognitionRef.current.stop();
+      recognitionRef.current = null;
+      setIsListening(false);
+      return;
+    }
+
+    try {
+      const rec = new Ctor();
+      rec.lang = typeof navigator !== "undefined" ? navigator.language || "en-US" : "en-US";
+      rec.interimResults = true;
+      rec.continuous = false;
+      voiceBaseDraftRef.current = draft.trim();
+
+      rec.onresult = (event) => {
+        let spoken = "";
+        for (let i = 0; i < event.results.length; i++) {
+          const piece = event.results[i]?.[0]?.transcript ?? "";
+          if (piece) spoken += piece;
+        }
+        const prefix = voiceBaseDraftRef.current;
+        setDraft(prefix ? `${prefix} ${spoken.trim()}` : spoken.trim());
+      };
+
+      rec.onerror = () => {
+        recognitionRef.current = null;
+        setIsListening(false);
+      };
+
+      rec.onend = () => {
+        recognitionRef.current = null;
+        setIsListening(false);
+      };
+
+      recognitionRef.current = rec;
+      setIsListening(true);
+      rec.start();
+    } catch {
+      recognitionRef.current = null;
+      setIsListening(false);
+    }
+  };
 
   useEffect(() => {
     if (!lightboxImage) return;
@@ -196,6 +326,12 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
     if (!thread || isBusy) return;
     const text = draft.trim();
     if (!text && pendingImages.length === 0) return;
+
+    if (isListening && recognitionRef.current) {
+      recognitionRef.current.stop();
+      recognitionRef.current = null;
+      setIsListening(false);
+    }
 
     const outgoingImages = pendingImages;
     setDraft("");
@@ -306,9 +442,10 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
           </button>
           {activeRun && onCancelRun ? (
             <button
+              key="header-stop-btn"
               type="button"
               className="btn-stop btn-xs-pad"
-              disabled={cancelling}
+              disabled={cancelling || !stopArmed}
               onClick={() => void onCancelRun(activeRun.id)}
               title="Stop active run and all sub-agents"
             >
@@ -316,6 +453,7 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
             </button>
           ) : (
             <button
+              key="header-run-btn"
               type="button"
               className="btn-primary btn-xs-pad"
               disabled={isBusy}
@@ -395,6 +533,31 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
           />
         ))}
 
+        {pendingClarifications.map((clarification) => (
+          <ClarificationCard
+            key={clarification.id}
+            item={clarification}
+            onAnswer={
+              onAnswerClarification ??
+              (async () => {
+                /* noop */
+              })
+            }
+            onJumpToThread={onOpenThread}
+          />
+        ))}
+
+        {streamingText && (
+          <div className="msg msg-assistant msg-streaming" aria-live="polite">
+            <div className="msg-meta">
+              <strong>{thread.title}</strong>
+              <span className="streaming-label">Streaming live</span>
+            </div>
+            <MarkdownBody content={streamingText} />
+            <span className="stream-cursor" aria-hidden="true" />
+          </div>
+        )}
+
         {activeRun && (
           <LiveActivityCard
             activeRun={activeRun}
@@ -409,12 +572,16 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
           />
         )}
 
-        {messages.length === 0 && pendingApprovals.length === 0 && !activeRun && (
-          <div className="empty-state-box">
-            No activity in this session yet. Click <strong>Run</strong>, paste or attach a
-            screenshot for visual inspection, or type an instruction below.
-          </div>
-        )}
+        {messages.length === 0 &&
+          pendingApprovals.length === 0 &&
+          pendingClarifications.length === 0 &&
+          !streamingText &&
+          !activeRun && (
+            <div className="empty-state-box">
+              No activity in this session yet. Click <strong>Run</strong>, tap the microphone or
+              attach a screenshot for visual inspection, or type an instruction below.
+            </div>
+          )}
         <div ref={bottomRef} />
       </div>
 
@@ -457,7 +624,7 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
             className="attach-btn"
             title="Attach screenshot or image (or paste with Ctrl/Cmd+V)"
             aria-label="Attach screenshot or image"
-            disabled={sending || pendingImages.length >= MAX_ATTACHMENTS}
+            disabled={isBusy || pendingImages.length >= MAX_ATTACHMENTS}
             onClick={() => fileInputRef.current?.click()}
           >
             <svg
@@ -476,6 +643,33 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
             </svg>
           </button>
 
+          {speechSupported && (
+            <button
+              type="button"
+              className={`attach-btn mic-btn ${isListening ? "listening" : ""}`}
+              title={isListening ? "Stop voice input" : "Speak command to Jarvis"}
+              aria-label={isListening ? "Stop voice input" : "Start voice input"}
+              disabled={isBusy}
+              onClick={toggleVoiceInput}
+            >
+              <svg
+                width="17"
+                height="17"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              >
+                <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z" />
+                <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                <line x1="12" y1="19" x2="12" y2="23" />
+                <line x1="8" y1="23" x2="16" y2="23" />
+              </svg>
+            </button>
+          )}
+
           <label className="dry-run-toggle" title="Simulate mutating tools without side effects">
             <input
               type="checkbox"
@@ -487,9 +681,11 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
           <input
             type="text"
             placeholder={
-              activeRun
-                ? `${thread.title} is running — click Stop to cancel...`
-                : `Message ${thread.title} or paste screenshot (Ctrl+V)...`
+              isListening
+                ? "Listening... speak your command"
+                : activeRun
+                  ? `${thread.title} is running — tap Stop to cancel...`
+                  : `Message ${thread.title} or paste screenshot...`
             }
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
@@ -498,15 +694,17 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
           />
           {activeRun && onCancelRun ? (
             <button
+              key="composer-stop-btn"
               type="button"
               className="btn-stop"
-              disabled={cancelling}
+              disabled={cancelling || !stopArmed}
               onClick={() => void onCancelRun(activeRun.id)}
             >
               {cancelling ? "Stopping..." : "■ Stop"}
             </button>
           ) : (
             <button
+              key="composer-send-btn"
               type="submit"
               className="btn-primary"
               disabled={isBusy || (!draft.trim() && pendingImages.length === 0)}

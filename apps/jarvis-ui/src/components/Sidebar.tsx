@@ -79,6 +79,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       if (
         pendingCount > 0 ||
         latestRun?.status === "waiting_approval" ||
+        latestRun?.status === "waiting_input" ||
         latestRun?.status === "waiting_auth"
       ) {
         needsAttention.push(agent);

@@ -5,6 +5,7 @@ import type {
   AgentSummary,
   ApprovalRecord,
   BusEvent,
+  ClarificationRecord,
   CorrelationTrace,
   EvaluatorMetrics,
   HealthResponse,
@@ -164,6 +165,24 @@ export class JarvisClient {
     payload: ApprovalDecisionPayload
   ): Promise<ApprovalRecord> {
     return this.request(`/api/approvals/${encodeURIComponent(approvalId)}/decide`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  listClarifications(pendingOnly = false): Promise<ClarificationRecord[]> {
+    return this.request(`/api/clarifications?pending_only=${pendingOnly}`);
+  }
+
+  answerClarification(
+    clarificationId: string,
+    payload: { answer?: string; remember?: boolean; dismissed?: boolean }
+  ): Promise<{
+    clarification: ClarificationRecord;
+    memory_key: string | null;
+    resumed_run: RunRecord | null;
+  }> {
+    return this.request(`/api/clarifications/${encodeURIComponent(clarificationId)}/answer`, {
       method: "POST",
       body: JSON.stringify(payload),
     });

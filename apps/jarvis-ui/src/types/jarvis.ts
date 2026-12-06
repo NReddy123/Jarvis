@@ -113,12 +113,39 @@ export interface RunRecord {
   trigger_source: string;
   dry_run?: boolean;
   prompt?: string | null;
-  status: "running" | "waiting_approval" | "waiting_auth" | "completed" | "canceled" | "failed";
+  status:
+    | "running"
+    | "waiting_approval"
+    | "waiting_input"
+    | "waiting_auth"
+    | "completed"
+    | "canceled"
+    | "failed";
   steps_taken: number;
   duration_ms?: number | null;
   error?: string | null;
   started_at: string;
   finished_at?: string | null;
+}
+
+export interface ClarificationRecord {
+  id: string;
+  run_id: string;
+  thread_id: string;
+  parent_thread_id?: string | null;
+  parent_run_id?: string | null;
+  correlation_id: string;
+  agent_id: string;
+  agent_name: string;
+  question: string;
+  context?: string | null;
+  options: string[];
+  remember_key?: string | null;
+  status: "pending" | "answered" | "dismissed";
+  answer?: string | null;
+  remembered?: boolean;
+  created_at: string;
+  answered_at?: string | null;
 }
 
 export type A2ATaskState =

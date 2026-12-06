@@ -53,6 +53,13 @@ export const LiveActivityCard: React.FC<LiveActivityCardProps> = ({
   const [elapsedMs, setElapsedMs] = useState(() =>
     Math.max(0, Date.now() - Date.parse(activeRun.started_at))
   );
+  const [stopArmed, setStopArmed] = useState(false);
+
+  useEffect(() => {
+    setStopArmed(false);
+    const guardTimer = window.setTimeout(() => setStopArmed(true), 650);
+    return () => window.clearTimeout(guardTimer);
+  }, [activeRun.id]);
 
   useEffect(() => {
     const startMs = Date.parse(activeRun.started_at);
@@ -148,7 +155,7 @@ export const LiveActivityCard: React.FC<LiveActivityCardProps> = ({
         <button
           type="button"
           className="btn-stop btn-xs"
-          disabled={cancelling}
+          disabled={cancelling || !stopArmed}
           onClick={() => onCancel(activeRun.id)}
           title="Stop this run and all active sub-agents immediately"
         >
