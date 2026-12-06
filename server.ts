@@ -92,6 +92,8 @@ interface ApprovalRecord {
   id: string;
   run_id: string;
   thread_id: string;
+  parent_thread_id?: string | null;
+  correlation_id?: string | null;
   agent_id: string;
   tool_name: string;
   tool_args: unknown;
@@ -141,12 +143,70 @@ interface RunRecord {
   trigger_source: string;
   dry_run: boolean;
   prompt?: string | null;
-  status: "running" | "waiting_approval" | "waiting_auth" | "completed" | "failed";
+  status: "running" | "waiting_approval" | "waiting_auth" | "completed" | "canceled" | "failed";
   steps_taken: number;
   duration_ms?: number | null;
   error?: string | null;
   started_at: string;
   finished_at?: string | null;
+}
+
+type A2ATaskState =
+  | "submitted"
+  | "working"
+  | "input-required"
+  | "completed"
+  | "canceled"
+  | "failed";
+
+interface A2ATaskStep {
+  id: string;
+  label: string;
+  status: "running" | "ok" | "err" | "waiting";
+  tool_name?: string;
+  started_at: string;
+  finished_at?: string | null;
+}
+
+interface A2ATaskRecord {
+  id: string;
+  protocol: "a2a/1.0";
+  correlation_id: string;
+  parent_run_id: string | null;
+  parent_thread_id: string | null;
+  child_run_id: string | null;
+  from_agent: string;
+  to_agent: string;
+  to_agent_name: string;
+  target_thread_id: string;
+  task: string;
+  state: A2ATaskState;
+  status_message: string;
+  steps: A2ATaskStep[];
+  pending_approval_id?: string | null;
+  created_at: string;
+  updated_at: string;
+  finished_at?: string | null;
+}
+
+interface A2AAgentCard {
+  id: string;
+  name: string;
+  description: string;
+  version: string;
+  protocolVersion: string;
+  url: string;
+  capabilities: {
+    streaming: boolean;
+    pushNotifications: boolean;
+    stateTransitionHistory: boolean;
+  };
+  skills: Array<{
+    id: string;
+    name: string;
+    description: string;
+    tags: string[];
+  }>;
 }
 
 interface MemoryEntry {
@@ -195,6 +255,51 @@ const STARTED_AT = Date.now();
 const AGENT_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,60}$/;
 const PLAYWRIGHT_MCP_ENABLED = process.env.JARVIS_PLAYWRIGHT_MCP === "true";
 const CHROMIUM_PROFILE_DIR = process.env.JARVIS_CHROMIUM_PROFILE || "./data/chromium-profile";
+const STATE_FILE_PATH = path.resolve(process.cwd(), "data/jarvis-state.json");
+const SUBAGENT_TIMEOUT_MS = Number(process.env.JARVIS_SUBAGENT_TIMEOUT_MS || 45_000);
+
+class RunCanceledError extends Error {
+  constructor(message = "Execution canceled by user.") {
+    super(message);
+    this.name = "RunCanceledError";
+  }
+}
+
+function isAbortError(err: unknown): boolean {
+  if (!err) return false;
+  if (err instanceof RunCanceledError) return true;
+  if (err instanceof Error && (err.name === "AbortError" || err.name === "RunCanceledError")) {
+    return true;
+  }
+  return false;
+}
+
+function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(
+      signal.reason instanceof Error ? signal.reason : new RunCanceledError("Canceled by user.")
+    );
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(
+        signal.reason instanceof Error ? signal.reason : new RunCanceledError("Canceled by user.")
+      );
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      }
+    );
+  });
+}
 
 const DATA_URL_RE = /^data:(image\/(?:png|jpeg|jpg|webp|gif));base64,([A-Za-z0-9+/=\s]+)$/;
 
@@ -598,6 +703,38 @@ const ALL_TOOL_DECLARATIONS: FunctionDeclaration[] = [
     },
   },
   {
+    name: "list_agents",
+    description:
+      "List all available specialist Jarvis agents with their IDs, descriptions, tools, and latest run statuses so the orchestrator can route tasks accurately.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {},
+    },
+  },
+  {
+    name: "delegate_to_agent",
+    description:
+      "Delegate a task to a specialist Jarvis agent (e.g., github-reviewer, friday-timesheet, security-triage, daily-briefing), run it on the same workflow trace, and return its findings, tool outcomes, and any pending approvals.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        agent_id: {
+          type: Type.STRING,
+          description: "Target specialist agent ID (e.g. github-reviewer, friday-timesheet, security-triage, daily-briefing)",
+        },
+        task: {
+          type: Type.STRING,
+          description: "Clear instruction or question for the specialist agent to execute",
+        },
+        forward_attachments: {
+          type: Type.BOOLEAN,
+          description: "Forward the user's latest attached screenshot(s) from this chat to the specialist agent (default true)",
+        },
+      },
+      required: ["agent_id", "task"],
+    },
+  },
+  {
     name: "publish_bus_event",
     description:
       "Publish an event to the internal Jarvis event bus so downstream subscribed agents (e.g. security-triage on github.pr.flagged) automatically chain and react.",
@@ -622,6 +759,8 @@ const ALL_TOOL_DECLARATIONS: FunctionDeclaration[] = [
 
 function declaredRisk(toolName: string): TrustTier {
   switch (toolName) {
+    case "list_agents":
+    case "delegate_to_agent":
     case "github_list_recent_prs":
     case "memory_read":
     case "memory_search":
@@ -651,7 +790,217 @@ const standingRules = new Map<string, StandingRule>();
 const runs: RunRecord[] = [];
 const events: BusEvent[] = [];
 const memoryEntries: MemoryEntry[] = [];
+const a2aTasks = new Map<string, A2ATaskRecord>();
 const wsClients = new Set<WebSocket>();
+
+interface ActiveRunEntry {
+  controller: AbortController;
+  run: RunRecord;
+  parentRunId: string | null;
+  childRunIds: Set<string>;
+  a2aTask?: A2ATaskRecord;
+}
+
+const activeRuns = new Map<string, ActiveRunEntry>();
+
+let persistTimer: ReturnType<typeof setTimeout> | null = null;
+
+function schedulePersistState() {
+  if (persistTimer) clearTimeout(persistTimer);
+  persistTimer = setTimeout(() => {
+    try {
+      fs.mkdirSync(path.dirname(STATE_FILE_PATH), { recursive: true });
+      const trimmedMessages: Record<string, MessageRecord[]> = {};
+      for (const [tid, list] of messagesByThread.entries()) {
+        trimmedMessages[tid] = list.slice(-50).map((m) => ({
+          ...m,
+          attachments: m.attachments?.map((a) =>
+            a.data_url.length > 600_000
+              ? { ...a, data_url: "" }
+              : a
+          ).filter((a) => Boolean(a.data_url)),
+        }));
+      }
+      const snapshot = {
+        saved_at: new Date().toISOString(),
+        threads: Array.from(threads.values()),
+        messagesByThread: trimmedMessages,
+        approvals: Array.from(approvals.values()).slice(0, 80),
+        standingRules: Array.from(standingRules.values()),
+        memoryEntries: memoryEntries.slice(0, 120),
+      };
+      fs.writeFileSync(STATE_FILE_PATH, JSON.stringify(snapshot), "utf-8");
+    } catch (err) {
+      console.warn("[jarvis-server] Failed to persist state:", err);
+    }
+  }, 450);
+}
+
+function hydratePersistedState() {
+  if (!fs.existsSync(STATE_FILE_PATH)) return;
+  try {
+    const raw = fs.readFileSync(STATE_FILE_PATH, "utf-8");
+    const parsed = JSON.parse(raw) as {
+      threads?: ThreadRecord[];
+      messagesByThread?: Record<string, MessageRecord[]>;
+      approvals?: ApprovalRecord[];
+      standingRules?: StandingRule[];
+      memoryEntries?: MemoryEntry[];
+    };
+    for (const t of parsed.threads ?? []) {
+      if (t && t.id && agents.has(t.agent_id)) {
+        threads.set(t.id, t);
+      }
+    }
+    for (const [tid, list] of Object.entries(parsed.messagesByThread ?? {})) {
+      if (threads.has(tid) && Array.isArray(list)) {
+        messagesByThread.set(tid, list);
+      }
+    }
+    for (const ap of parsed.approvals ?? []) {
+      if (ap && ap.id) approvals.set(ap.id, ap);
+    }
+    for (const rule of parsed.standingRules ?? []) {
+      if (rule && rule.id && Date.parse(rule.expires_at) > Date.now()) {
+        standingRules.set(rule.id, rule);
+      }
+    }
+    for (const mem of parsed.memoryEntries ?? []) {
+      if (mem && mem.id) memoryEntries.push(mem);
+    }
+  } catch (err) {
+    console.warn("[jarvis-server] Skipping unreadable state file:", err);
+  }
+}
+
+hydratePersistedState();
+
+function buildAgentCard(agent: AgentDefinition, baseUrl = ""): A2AAgentCard {
+  const isOrchestrator = agent.meta.id === "jarvis";
+  const skills = isOrchestrator
+    ? Array.from(agents.values())
+        .filter((a) => a.meta.enabled && a.meta.id !== "jarvis")
+        .map((a) => ({
+          id: a.meta.id,
+          name: a.meta.name,
+          description: a.meta.description,
+          tags: a.meta.tools,
+        }))
+    : [
+        {
+          id: agent.meta.id,
+          name: agent.meta.name,
+          description: agent.meta.description,
+          tags: agent.meta.tools,
+        },
+      ];
+
+  return {
+    id: agent.meta.id,
+    name: agent.meta.name,
+    description: agent.meta.description,
+    version: agent.meta.version,
+    protocolVersion: "0.2.0",
+    url: `${baseUrl}/api/a2a/rpc`,
+    capabilities: {
+      streaming: true,
+      pushNotifications: false,
+      stateTransitionHistory: true,
+    },
+    skills,
+  };
+}
+
+function emitA2ATaskUpdate(task: A2ATaskRecord, correlation: CorrelationContext) {
+  task.updated_at = nowIso();
+  a2aTasks.set(task.id, task);
+  if (a2aTasks.size > 100) {
+    const oldestKey = a2aTasks.keys().next().value;
+    if (oldestKey) a2aTasks.delete(oldestKey);
+  }
+  publishEvent(
+    `a2a.task.${task.id}`,
+    "a2a_task_updated",
+    task.to_agent,
+    task.parent_thread_id ?? task.target_thread_id,
+    task.child_run_id ?? task.parent_run_id,
+    correlation,
+    { task }
+  );
+}
+
+function cancelRunTree(
+  runId: string,
+  reason = "Canceled by user."
+): { canceled_run_ids: string[]; canceled_task_ids: string[] } {
+  const canceledRunIds: string[] = [];
+  const canceledTaskIds: string[] = [];
+  const visited = new Set<string>();
+
+  const abortRecursive = (id: string) => {
+    if (visited.has(id)) return;
+    visited.add(id);
+
+    const entry = activeRuns.get(id);
+    if (entry) {
+      // Abort children first so cascading stop is immediate
+      for (const childId of Array.from(entry.childRunIds)) {
+        abortRecursive(childId);
+      }
+      // Also find any active run referencing this id as parentRunId
+      for (const [otherId, other] of activeRuns.entries()) {
+        if (other.parentRunId === id) {
+          abortRecursive(otherId);
+        }
+      }
+
+      if (!entry.controller.signal.aborted) {
+        entry.controller.abort(new RunCanceledError(reason));
+      }
+      if (entry.run.status === "running") {
+        entry.run.status = "canceled";
+        entry.run.error = reason;
+        entry.run.finished_at = nowIso();
+        entry.run.duration_ms = Math.max(0, Date.now() - Date.parse(entry.run.started_at));
+        canceledRunIds.push(entry.run.id);
+
+        publishEvent(
+          `agent.${entry.run.agent_id}.run`,
+          "agent_run_canceled",
+          entry.run.agent_id,
+          entry.run.thread_id,
+          entry.run.id,
+          {
+            correlation_id: entry.run.correlation_id,
+            hop_count: entry.run.hop_count,
+            causation_event_id: null,
+          },
+          { reason }
+        );
+      }
+      if (entry.a2aTask && entry.a2aTask.state !== "completed" && entry.a2aTask.state !== "failed") {
+        entry.a2aTask.state = "canceled";
+        entry.a2aTask.status_message = reason;
+        entry.a2aTask.finished_at = nowIso();
+        for (const st of entry.a2aTask.steps) {
+          if (st.status === "running") {
+            st.status = "err";
+            st.finished_at = nowIso();
+          }
+        }
+        canceledTaskIds.push(entry.a2aTask.id);
+        emitA2ATaskUpdate(entry.a2aTask, {
+          correlation_id: entry.run.correlation_id,
+          hop_count: entry.run.hop_count,
+          causation_event_id: null,
+        });
+      }
+    }
+  };
+
+  abortRecursive(runId);
+  return { canceled_run_ids: canceledRunIds, canceled_task_ids: canceledTaskIds };
+}
 
 const mcpIntegrations: McpIntegration[] = [
   {
@@ -924,6 +1273,7 @@ function appendMessage(
   if (thread) {
     thread.updated_at = msg.created_at;
   }
+  schedulePersistState();
   return msg;
 }
 
@@ -993,6 +1343,7 @@ async function upsertSemanticMemory(
     existing.embedding = embedding;
     existing.embedding_model = embedding ? EMBEDDING_MODEL : null;
     existing.updated_at = ts;
+    schedulePersistState();
     return existing;
   }
 
@@ -1007,6 +1358,7 @@ async function upsertSemanticMemory(
     updated_at: ts,
   };
   memoryEntries.unshift(entry);
+  schedulePersistState();
   return entry;
 }
 
@@ -1149,8 +1501,12 @@ async function executeTool(
   correlation: CorrelationContext,
   toolName: string,
   args: Record<string, unknown>,
-  dryRun: boolean
+  dryRun: boolean,
+  signal?: AbortSignal
 ): Promise<ToolExecutionOutput> {
+  if (signal?.aborted) {
+    throw signal.reason instanceof Error ? signal.reason : new RunCanceledError();
+  }
   switch (toolName) {
     case "github_list_recent_prs": {
       const configuredRepo = process.env.GITHUB_REVIEW_REPO?.trim();
@@ -1175,8 +1531,9 @@ async function executeTool(
       const [prsResp, commitsResp] = await Promise.all([
         fetch(`https://api.github.com/repos/${repo}/pulls?state=open&per_page=${limit}`, {
           headers,
+          signal,
         }),
-        fetch(`https://api.github.com/repos/${repo}/commits?per_page=5`, { headers }),
+        fetch(`https://api.github.com/repos/${repo}/commits?per_page=5`, { headers, signal }),
       ]);
 
       if (!prsResp.ok) {
@@ -1544,6 +1901,187 @@ async function executeTool(
       };
     }
 
+    case "list_agents": {
+      const specialists = Array.from(agents.values())
+        .filter((a) => a.meta.enabled && a.meta.id !== agent.meta.id)
+        .map((a) => {
+          const latestRun = runs.find((r) => r.agent_id === a.meta.id);
+          const pendingCount = Array.from(approvals.values()).filter(
+            (ap) => ap.agent_id === a.meta.id && ap.status === "pending"
+          ).length;
+          return {
+            id: a.meta.id,
+            name: a.meta.name,
+            description: a.meta.description,
+            tools: a.meta.tools,
+            latest_run_status: latestRun?.status ?? "idle",
+            pending_approvals: pendingCount,
+          };
+        })
+        .sort((a, b) => a.id.localeCompare(b.id));
+      return { data: { count: specialists.length, specialists } };
+    }
+
+    case "delegate_to_agent": {
+      const targetId = String(args.agent_id ?? "").trim();
+      const task = String(args.task ?? "").trim();
+      const forwardAttachments = args.forward_attachments !== false;
+
+      if (!targetId || !task) {
+        throw new Error("Both `agent_id` and `task` are required for delegate_to_agent.");
+      }
+      if (targetId === agent.meta.id) {
+        throw new Error("An agent cannot delegate to itself.");
+      }
+      if (correlation.hop_count >= MAX_EVENT_HOPS) {
+        throw new Error(`Delegation blocked: max hop limit (${MAX_EVENT_HOPS}) reached.`);
+      }
+
+      const target = agents.get(targetId);
+      if (!target) {
+        const available = Array.from(agents.keys())
+          .filter((id) => id !== agent.meta.id)
+          .join(", ");
+        throw new Error(`Agent \`${targetId}\` not found. Available specialists: ${available}`);
+      }
+      if (!target.meta.enabled) {
+        throw new Error(`Agent \`${targetId}\` is currently disabled.`);
+      }
+
+      // Forward screenshots from the caller thread's latest user message if present
+      let forwardedImages: ImageAttachment[] | undefined;
+      if (forwardAttachments) {
+        const callerMsgs = messagesByThread.get(threadId) ?? [];
+        const latestUserWithImg = [...callerMsgs]
+          .reverse()
+          .find((m) => m.role === "user" && m.attachments && m.attachments.length > 0);
+        if (latestUserWithImg?.attachments?.length) {
+          forwardedImages = latestUserWithImg.attachments;
+        }
+      }
+
+      const targetThread = getOrCreateDefaultThread(target);
+      const beforeCount = (messagesByThread.get(targetThread.id) ?? []).length;
+
+      // Create formal A2A Task Envelope (submitted -> working -> completed|input-required|canceled|failed)
+      const a2aTask: A2ATaskRecord = {
+        id: crypto.randomUUID(),
+        protocol: "a2a/1.0",
+        correlation_id: correlation.correlation_id,
+        parent_run_id: runId,
+        parent_thread_id: threadId,
+        child_run_id: null,
+        from_agent: agent.meta.id,
+        to_agent: target.meta.id,
+        to_agent_name: target.meta.name,
+        target_thread_id: targetThread.id,
+        task,
+        state: "submitted",
+        status_message: `Dispatching to ${target.meta.name}...`,
+        steps: [],
+        pending_approval_id: null,
+        created_at: nowIso(),
+        updated_at: nowIso(),
+        finished_at: null,
+      };
+      emitA2ATaskUpdate(a2aTask, correlation);
+
+      const delegationEvt = publishEvent(
+        `agent.${agent.meta.id}.delegated`,
+        "agent_delegated",
+        agent.meta.id,
+        threadId,
+        runId,
+        correlation,
+        {
+          a2a_task_id: a2aTask.id,
+          protocol: a2aTask.protocol,
+          from_agent: agent.meta.id,
+          to_agent: target.meta.id,
+          target_thread_id: targetThread.id,
+          task,
+          forwarded_attachments: forwardedImages?.length ?? 0,
+        }
+      );
+
+      const childCorrelation = nextCorrelation(correlation, delegationEvt.id);
+      const delegatedMsg = appendMessage(
+        targetThread.id,
+        "user",
+        `[A2A Task ${a2aTask.id.slice(0, 8)} from ${agent.meta.name}] ${task}`,
+        null,
+        undefined,
+        forwardedImages
+      );
+      publishEvent(
+        `thread.${targetThread.id}.message`,
+        "message_posted",
+        target.meta.id,
+        targetThread.id,
+        null,
+        childCorrelation,
+        { message: delegatedMsg }
+      );
+
+      const childRun = await executeRun(
+        target,
+        targetThread.id,
+        `a2a:${agent.meta.id}`,
+        childCorrelation,
+        {
+          parentRunId: runId,
+          parentThreadId: threadId,
+          dryRun,
+          prompt: task,
+          parentSignal: signal,
+          timeoutMs: SUBAGENT_TIMEOUT_MS,
+          a2aTask,
+        }
+      );
+
+      const targetMsgs = messagesByThread.get(targetThread.id) ?? [];
+      const newMsgs = targetMsgs.slice(beforeCount + 1);
+      const assistantReplies = newMsgs
+        .filter((m) => m.role === "assistant")
+        .map((m) => m.content);
+      const toolsUsed = newMsgs
+        .filter((m) => m.role === "tool" && m.tool_name)
+        .map((m) => m.tool_name as string);
+      const capturedAttachments = newMsgs
+        .filter((m) => m.role === "tool" && m.attachments && m.attachments.length > 0)
+        .flatMap((m) => m.attachments ?? []);
+      const childPendingApprovals = Array.from(approvals.values())
+        .filter((ap) => ap.run_id === childRun.id && ap.status === "pending")
+        .map((ap) => ({
+          id: ap.id,
+          tool_name: ap.tool_name,
+          reason: ap.reason,
+          tool_args: ap.tool_args,
+        }));
+
+      return {
+        data: {
+          a2a_task_id: a2aTask.id,
+          protocol: a2aTask.protocol,
+          a2a_state: a2aTask.state,
+          delegated_to: target.meta.id,
+          agent_name: target.meta.name,
+          target_thread_id: targetThread.id,
+          run_id: childRun.id,
+          status: childRun.status,
+          steps_taken: childRun.steps_taken,
+          duration_ms: childRun.duration_ms,
+          tools_used: toolsUsed,
+          pending_approvals: childPendingApprovals,
+          response:
+            assistantReplies.join("\n\n").trim() ||
+            childRun.error ||
+            "(Specialist agent completed without text output.)",
+        },
+        attachments: capturedAttachments.length > 0 ? capturedAttachments : undefined,
+      };
+    }
+
     case "publish_bus_event": {
       const topic = String(args.topic ?? "custom.event").trim();
       const payload = args.payload ?? {};
@@ -1584,6 +2122,21 @@ function buildSystemInstruction(agent: AgentDefinition, dryRun: boolean): string
       ? scopedMemories.map((m) => `- ${m.key}: ${m.value}`).join("\n")
       : "(empty)";
 
+  const rosterBlock =
+    agent.meta.tools.includes("delegate_to_agent") || agent.meta.tools.includes("*")
+      ? [
+          "",
+          "## Available Specialist Agents",
+          ...Array.from(agents.values())
+            .filter((a) => a.meta.enabled && a.meta.id !== agent.meta.id)
+            .sort((a, b) => a.meta.id.localeCompare(b.meta.id))
+            .map(
+              (a) =>
+                `- \`${a.meta.id}\` (${a.meta.name}): ${a.meta.description} [tools: ${a.meta.tools.join(", ")}]`
+            ),
+        ].join("\n")
+      : "";
+
   return [
     `You are Jarvis agent "${agent.meta.name}" (id: ${agent.meta.id}).`,
     `Current UTC time: ${nowIso()}.`,
@@ -1591,6 +2144,7 @@ function buildSystemInstruction(agent: AgentDefinition, dryRun: boolean): string
       ? "MODE: DRY-RUN EVALUATION. Mutating tools are simulated without side effects so the user can safely test this runbook."
       : "MODE: LIVE EXECUTION.",
     `Configured defaults: GITHUB_REVIEW_REPO=${process.env.GITHUB_REVIEW_REPO || "NReddy123/Jarvis"}, TIMESHEET_URL=${process.env.TIMESHEET_URL || "https://timesheet.example.com"}, PLAYWRIGHT_MCP_CONNECTED=${PLAYWRIGHT_MCP_ENABLED}.`,
+    rosterBlock,
     "",
     "## Recent Agent Memory",
     memBlock,
@@ -1649,15 +2203,24 @@ function buildConversationContents(threadId: string): Content[] {
   return contents;
 }
 
-async function executeRun(
+interface ExecuteRunOptions {
+  parentRunId?: string | null;
+  parentThreadId?: string | null;
+  dryRun?: boolean;
+  prompt?: string | null;
+  parentSignal?: AbortSignal;
+  timeoutMs?: number;
+  a2aTask?: A2ATaskRecord;
+  preAllocatedRun?: RunRecord;
+}
+
+function allocateRunRecord(
   agent: AgentDefinition,
   threadId: string,
   triggerSource: string,
   correlation: CorrelationContext,
-  opts?: { parentRunId?: string | null; dryRun?: boolean; prompt?: string | null }
-): Promise<RunRecord> {
-  const dryRun = Boolean(opts?.dryRun);
-  const startedMs = Date.now();
+  opts?: ExecuteRunOptions
+): RunRecord {
   const run: RunRecord = {
     id: crypto.randomUUID(),
     agent_id: agent.meta.id,
@@ -1666,7 +2229,7 @@ async function executeRun(
     parent_run_id: opts?.parentRunId ?? null,
     hop_count: correlation.hop_count,
     trigger_source: triggerSource,
-    dry_run: dryRun,
+    dry_run: Boolean(opts?.dryRun),
     prompt: opts?.prompt ?? null,
     status: "running",
     steps_taken: 0,
@@ -1677,6 +2240,87 @@ async function executeRun(
   };
   runs.unshift(run);
   if (runs.length > 150) runs.length = 150;
+  return run;
+}
+
+function startRunAsync(
+  agent: AgentDefinition,
+  threadId: string,
+  triggerSource: string,
+  correlation: CorrelationContext,
+  opts?: ExecuteRunOptions
+): RunRecord {
+  const preAllocatedRun = allocateRunRecord(agent, threadId, triggerSource, correlation, opts);
+  void executeRun(agent, threadId, triggerSource, correlation, {
+    ...opts,
+    preAllocatedRun,
+  });
+  return preAllocatedRun;
+}
+
+async function executeRun(
+  agent: AgentDefinition,
+  threadId: string,
+  triggerSource: string,
+  correlation: CorrelationContext,
+  opts?: ExecuteRunOptions
+): Promise<RunRecord> {
+  const dryRun = Boolean(opts?.dryRun);
+  const run =
+    opts?.preAllocatedRun ??
+    allocateRunRecord(agent, threadId, triggerSource, correlation, opts);
+  const startedMs = Date.parse(run.started_at) || Date.now();
+
+  // Hierarchical AbortController tree for cascading user cancellation + per-subagent timeout
+  const controller = new AbortController();
+  const entry: ActiveRunEntry = {
+    controller,
+    run,
+    parentRunId: opts?.parentRunId ?? null,
+    childRunIds: new Set<string>(),
+    a2aTask: opts?.a2aTask,
+  };
+  activeRuns.set(run.id, entry);
+
+  if (opts?.parentRunId) {
+    const parentEntry = activeRuns.get(opts.parentRunId);
+    parentEntry?.childRunIds.add(run.id);
+  }
+
+  const onParentAbort = () => {
+    if (!controller.signal.aborted) {
+      const reason =
+        opts?.parentSignal?.reason instanceof Error
+          ? opts.parentSignal.reason
+          : new RunCanceledError("Parent orchestrator run was canceled.");
+      controller.abort(reason);
+    }
+  };
+  if (opts?.parentSignal) {
+    if (opts.parentSignal.aborted) {
+      onParentAbort();
+    } else {
+      opts.parentSignal.addEventListener("abort", onParentAbort, { once: true });
+    }
+  }
+
+  let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+  if (opts?.timeoutMs && opts.timeoutMs > 0) {
+    timeoutTimer = setTimeout(() => {
+      if (!controller.signal.aborted) {
+        controller.abort(
+          new Error(`Sub-agent \`${agent.meta.name}\` timed out after ${Math.round(opts.timeoutMs! / 1000)}s.`)
+        );
+      }
+    }, opts.timeoutMs);
+  }
+
+  if (opts?.a2aTask) {
+    opts.a2aTask.child_run_id = run.id;
+    opts.a2aTask.state = "working";
+    opts.a2aTask.status_message = `${agent.meta.name} is working...`;
+    emitA2ATaskUpdate(opts.a2aTask, correlation);
+  }
 
   publishEvent(
     `agent.${agent.meta.id}.run`,
@@ -1685,10 +2329,22 @@ async function executeRun(
     threadId,
     run.id,
     correlation,
-    { trigger_source: triggerSource, model: GEMINI_MODEL, dry_run: dryRun }
+    {
+      trigger_source: triggerSource,
+      model: GEMINI_MODEL,
+      dry_run: dryRun,
+      parent_run_id: opts?.parentRunId ?? null,
+      a2a_task_id: opts?.a2aTask?.id ?? null,
+    }
   );
 
   try {
+    if (controller.signal.aborted) {
+      throw controller.signal.reason instanceof Error
+        ? controller.signal.reason
+        : new RunCanceledError();
+    }
+
     const ai = createGeminiClient();
     const systemInstruction = buildSystemInstruction(agent, dryRun);
     const declarations = toolSpecsForAgent(agent);
@@ -1696,16 +2352,30 @@ async function executeRun(
     const maxSteps = Math.max(1, agent.meta.max_steps || 8);
 
     for (let step = 1; step <= maxSteps; step++) {
+      if (controller.signal.aborted) {
+        throw controller.signal.reason instanceof Error
+          ? controller.signal.reason
+          : new RunCanceledError();
+      }
       run.steps_taken = step;
 
-      const response = await ai.models.generateContent({
-        model: GEMINI_MODEL,
-        contents,
-        config: {
-          systemInstruction,
-          tools: declarations.length > 0 ? [{ functionDeclarations: declarations }] : undefined,
-        },
-      });
+      const response = await raceWithAbort(
+        ai.models.generateContent({
+          model: GEMINI_MODEL,
+          contents,
+          config: {
+            systemInstruction,
+            tools: declarations.length > 0 ? [{ functionDeclarations: declarations }] : undefined,
+          },
+        }),
+        controller.signal
+      );
+
+      if (controller.signal.aborted) {
+        throw controller.signal.reason instanceof Error
+          ? controller.signal.reason
+          : new RunCanceledError();
+      }
 
       const modelContent = response.candidates?.[0]?.content;
       const functionCalls = response.functionCalls;
@@ -1713,125 +2383,74 @@ async function executeRun(
       if (functionCalls && functionCalls.length > 0 && modelContent) {
         contents.push(modelContent);
 
-        const responseParts: NonNullable<Content["parts"]> = [];
-        let pausedForApproval = false;
+        // First check if any tool call requires human approval in live mode
+        const gatedCall = !dryRun
+          ? functionCalls.find((fc) => {
+              const pol = evaluatePolicy(agent, fc.name ?? "unknown_tool");
+              return pol.kind === "require_approval";
+            })
+          : undefined;
 
-        for (const fc of functionCalls) {
-          const toolName = fc.name ?? "unknown_tool";
-          const toolArgs = (fc.args ?? {}) as Record<string, unknown>;
+        if (gatedCall) {
+          const toolName = gatedCall.name ?? "unknown_tool";
+          const toolArgs = (gatedCall.args ?? {}) as Record<string, unknown>;
           const policy = evaluatePolicy(agent, toolName);
+          const reason =
+            policy.kind === "require_approval"
+              ? policy.reason
+              : `Tool \`${toolName}\` requires human approval.`;
 
-          // In live mode, pause gated tools in Approval Queue; in dry_run mode, simulate safely!
-          if (policy.kind === "require_approval" && !dryRun) {
-            const approval: ApprovalRecord = {
+          const approval: ApprovalRecord = {
+            id: crypto.randomUUID(),
+            run_id: run.id,
+            thread_id: threadId,
+            parent_thread_id: opts?.parentThreadId ?? null,
+            correlation_id: correlation.correlation_id,
+            agent_id: agent.meta.id,
+            tool_name: toolName,
+            tool_args: toolArgs,
+            original_args: toolArgs,
+            reason,
+            status: "pending",
+            decision_note: null,
+            created_at: nowIso(),
+            decided_at: null,
+          };
+          approvals.set(approval.id, approval);
+          schedulePersistState();
+
+          run.status = "waiting_approval";
+          run.duration_ms = Date.now() - startedMs;
+
+          if (opts?.a2aTask) {
+            opts.a2aTask.state = "input-required";
+            opts.a2aTask.status_message = `Waiting for your approval on ${toolName}`;
+            opts.a2aTask.pending_approval_id = approval.id;
+            opts.a2aTask.steps.push({
               id: crypto.randomUUID(),
-              run_id: run.id,
-              thread_id: threadId,
-              agent_id: agent.meta.id,
+              label: `Approval required: ${toolName}`,
+              status: "waiting",
               tool_name: toolName,
-              tool_args: toolArgs,
-              original_args: toolArgs,
-              reason: policy.reason,
-              status: "pending",
-              decision_note: null,
-              created_at: nowIso(),
-              decided_at: null,
-            };
-            approvals.set(approval.id, approval);
-
-            run.status = "waiting_approval";
-            run.duration_ms = Date.now() - startedMs;
-
-            const notice = appendMessage(
-              threadId,
-              "assistant",
-              `Approval required before running \`${toolName}\`.\nReason: ${policy.reason}\nReview, edit JSON arguments if needed, and Approve/Reject in the Approval Queue.`
-            );
-
-            publishEvent(
-              `approval.${approval.id}`,
-              "approval_requested",
-              agent.meta.id,
-              threadId,
-              run.id,
-              correlation,
-              { approval }
-            );
-            publishEvent(
-              `thread.${threadId}.message`,
-              "message_posted",
-              agent.meta.id,
-              threadId,
-              run.id,
-              correlation,
-              { message: notice }
-            );
-
-            pausedForApproval = true;
-            break;
+              started_at: nowIso(),
+              finished_at: null,
+            });
+            emitA2ATaskUpdate(opts.a2aTask, correlation);
           }
 
-          publishEvent(
-            `tool.${toolName}`,
-            "tool_call_started",
-            agent.meta.id,
+          const notice = appendMessage(
             threadId,
-            run.id,
-            correlation,
-            {
-              tool_name: toolName,
-              args: toolArgs,
-              dry_run: dryRun,
-              standing_rule_id: policy.kind === "allow" ? policy.matched_rule_id : undefined,
-            }
-          );
-
-          let toolResultPayload: Record<string, unknown>;
-          let toolAttachments: ImageAttachment[] | undefined;
-          try {
-            const outcome = await executeTool(
-              agent,
-              threadId,
-              run.id,
-              correlation,
-              toolName,
-              toolArgs,
-              dryRun
-            );
-            toolAttachments = outcome.attachments;
-            toolResultPayload = {
-              ok: true,
-              dry_run: dryRun,
-              standing_rule_applied: policy.kind === "allow" ? Boolean(policy.matched_rule_id) : false,
-              result: outcome.data,
-            };
-          } catch (toolErr) {
-            const errMsg = toolErr instanceof Error ? toolErr.message : String(toolErr);
-            toolResultPayload = { ok: false, error: errMsg };
-          }
-
-          const toolMsg = appendMessage(
-            threadId,
-            "tool",
-            JSON.stringify(toolResultPayload, null, 2),
-            dryRun ? `${toolName} [dry-run]` : toolName,
-            toolArgs,
-            toolAttachments
+            "assistant",
+            `Approval required before running \`${toolName}\`.\nReason: ${reason}\nReview, edit JSON arguments if needed, and Approve/Reject in the Approval Queue.`
           );
 
           publishEvent(
-            `tool.${toolName}`,
-            "tool_call_completed",
+            `approval.${approval.id}`,
+            "approval_requested",
             agent.meta.id,
-            threadId,
+            opts?.parentThreadId ?? threadId,
             run.id,
             correlation,
-            {
-              tool_name: toolName,
-              ok: toolResultPayload.ok,
-              dry_run: dryRun,
-              attachment_count: toolAttachments?.length ?? 0,
-            }
+            { approval }
           );
           publishEvent(
             `thread.${threadId}.message`,
@@ -1840,26 +2459,142 @@ async function executeRun(
             threadId,
             run.id,
             correlation,
-            { message: toolMsg }
+            { message: notice }
           );
-
-          responseParts.push({
-            functionResponse: {
-              id: fc.id,
-              name: toolName,
-              response: toolResultPayload,
-            },
-          });
-          // Feed any tool-captured screenshots straight into Gemini's next multimodal turn
-          for (const imgPart of attachmentsToGeminiParts(toolAttachments)) {
-            responseParts.push(imgPart);
-          }
-        }
-
-        if (pausedForApproval) {
           return run;
         }
 
+        // Execute all auto-approved / delegation tool calls in PARALLEL (Promise.all)
+        const parallelResults = await Promise.all(
+          functionCalls.map(async (fc) => {
+            const toolName = fc.name ?? "unknown_tool";
+            const toolArgs = (fc.args ?? {}) as Record<string, unknown>;
+            const policy = evaluatePolicy(agent, toolName);
+
+            let taskStep: A2ATaskStep | null = null;
+            if (opts?.a2aTask) {
+              taskStep = {
+                id: crypto.randomUUID(),
+                label: `Calling ${toolName}`,
+                status: "running",
+                tool_name: toolName,
+                started_at: nowIso(),
+                finished_at: null,
+              };
+              opts.a2aTask.steps.push(taskStep);
+              opts.a2aTask.status_message = `Running ${toolName}...`;
+              emitA2ATaskUpdate(opts.a2aTask, correlation);
+            }
+
+            publishEvent(
+              `tool.${toolName}`,
+              "tool_call_started",
+              agent.meta.id,
+              threadId,
+              run.id,
+              correlation,
+              {
+                tool_name: toolName,
+                args: toolArgs,
+                dry_run: dryRun,
+                standing_rule_id: policy.kind === "allow" ? policy.matched_rule_id : undefined,
+              }
+            );
+
+            let toolResultPayload: Record<string, unknown>;
+            let toolAttachments: ImageAttachment[] | undefined;
+            try {
+              const outcome = await raceWithAbort(
+                executeTool(
+                  agent,
+                  threadId,
+                  run.id,
+                  correlation,
+                  toolName,
+                  toolArgs,
+                  dryRun,
+                  controller.signal
+                ),
+                controller.signal
+              );
+              toolAttachments = outcome.attachments;
+              toolResultPayload = {
+                ok: true,
+                dry_run: dryRun,
+                standing_rule_applied: policy.kind === "allow" ? Boolean(policy.matched_rule_id) : false,
+                result: outcome.data,
+              };
+              if (taskStep && opts?.a2aTask) {
+                taskStep.status = "ok";
+                taskStep.finished_at = nowIso();
+                emitA2ATaskUpdate(opts.a2aTask, correlation);
+              }
+            } catch (toolErr) {
+              if (isAbortError(toolErr) || controller.signal.aborted) {
+                if (taskStep && opts?.a2aTask) {
+                  taskStep.status = "err";
+                  taskStep.finished_at = nowIso();
+                  emitA2ATaskUpdate(opts.a2aTask, correlation);
+                }
+                throw toolErr;
+              }
+              const errMsg = toolErr instanceof Error ? toolErr.message : String(toolErr);
+              toolResultPayload = { ok: false, error: errMsg };
+              if (taskStep && opts?.a2aTask) {
+                taskStep.status = "err";
+                taskStep.finished_at = nowIso();
+                emitA2ATaskUpdate(opts.a2aTask, correlation);
+              }
+            }
+
+            const toolMsg = appendMessage(
+              threadId,
+              "tool",
+              JSON.stringify(toolResultPayload, null, 2),
+              dryRun ? `${toolName} [dry-run]` : toolName,
+              toolArgs,
+              toolAttachments
+            );
+
+            publishEvent(
+              `tool.${toolName}`,
+              "tool_call_completed",
+              agent.meta.id,
+              threadId,
+              run.id,
+              correlation,
+              {
+                tool_name: toolName,
+                ok: toolResultPayload.ok,
+                dry_run: dryRun,
+                attachment_count: toolAttachments?.length ?? 0,
+              }
+            );
+            publishEvent(
+              `thread.${threadId}.message`,
+              "message_posted",
+              agent.meta.id,
+              threadId,
+              run.id,
+              correlation,
+              { message: toolMsg }
+            );
+
+            const parts: NonNullable<Content["parts"]> = [
+              {
+                functionResponse: {
+                  id: fc.id,
+                  name: toolName,
+                  response: toolResultPayload,
+                },
+              },
+              ...attachmentsToGeminiParts(toolAttachments),
+            ];
+            return parts;
+          })
+        );
+
+        const responseParts = parallelResults.flat();
         contents.push({ role: "user", parts: responseParts });
         continue;
       }
@@ -1870,6 +2605,13 @@ async function executeRun(
       run.status = "completed";
       run.duration_ms = Date.now() - startedMs;
       run.finished_at = nowIso();
+
+      if (opts?.a2aTask) {
+        opts.a2aTask.state = "completed";
+        opts.a2aTask.status_message = `Completed in ${(run.duration_ms / 1000).toFixed(1)}s`;
+        opts.a2aTask.finished_at = run.finished_at;
+        emitA2ATaskUpdate(opts.a2aTask, correlation);
+      }
 
       publishEvent(
         `thread.${threadId}.message`,
@@ -1900,6 +2642,12 @@ async function executeRun(
     run.status = "completed";
     run.duration_ms = Date.now() - startedMs;
     run.finished_at = nowIso();
+    if (opts?.a2aTask) {
+      opts.a2aTask.state = "completed";
+      opts.a2aTask.status_message = "Reached max step budget";
+      opts.a2aTask.finished_at = run.finished_at;
+      emitA2ATaskUpdate(opts.a2aTask, correlation);
+    }
     publishEvent(
       `thread.${threadId}.message`,
       "message_posted",
@@ -1911,11 +2659,59 @@ async function executeRun(
     );
     return run;
   } catch (err) {
+    const canceled = isAbortError(err) || controller.signal.aborted;
     const errMsg = err instanceof Error ? err.message : String(err);
+
+    if (canceled) {
+      if (run.status !== "canceled") {
+        run.status = "canceled";
+        run.error = errMsg;
+        run.duration_ms = Date.now() - startedMs;
+        run.finished_at = nowIso();
+        publishEvent(
+          `agent.${agent.meta.id}.run`,
+          "agent_run_canceled",
+          agent.meta.id,
+          threadId,
+          run.id,
+          correlation,
+          { reason: errMsg }
+        );
+      }
+      if (opts?.a2aTask && opts.a2aTask.state !== "canceled") {
+        opts.a2aTask.state = "canceled";
+        opts.a2aTask.status_message = errMsg;
+        opts.a2aTask.finished_at = nowIso();
+        emitA2ATaskUpdate(opts.a2aTask, correlation);
+      }
+      const cancelMsg = appendMessage(
+        threadId,
+        "assistant",
+        `*Stopped:* ${errMsg}`
+      );
+      publishEvent(
+        `thread.${threadId}.message`,
+        "message_posted",
+        agent.meta.id,
+        threadId,
+        run.id,
+        correlation,
+        { message: cancelMsg }
+      );
+      return run;
+    }
+
     run.status = "failed";
     run.error = errMsg;
     run.duration_ms = Date.now() - startedMs;
     run.finished_at = nowIso();
+
+    if (opts?.a2aTask) {
+      opts.a2aTask.state = "failed";
+      opts.a2aTask.status_message = errMsg;
+      opts.a2aTask.finished_at = run.finished_at;
+      emitA2ATaskUpdate(opts.a2aTask, correlation);
+    }
 
     const errorMsg = appendMessage(threadId, "assistant", `Run failed: ${errMsg}`);
     publishEvent(
@@ -1937,6 +2733,15 @@ async function executeRun(
       { error: errMsg }
     );
     return run;
+  } finally {
+    if (timeoutTimer) clearTimeout(timeoutTimer);
+    if (opts?.parentSignal) {
+      opts.parentSignal.removeEventListener("abort", onParentAbort);
+    }
+    if (opts?.parentRunId) {
+      activeRuns.get(opts.parentRunId)?.childRunIds.delete(run.id);
+    }
+    activeRuns.delete(run.id);
   }
 }
 
@@ -2114,6 +2919,7 @@ async function startServer() {
       prompt?: string;
       thread_id?: string;
       dry_run?: boolean;
+      sync?: boolean;
       attachments?: unknown;
     };
     const thread = body.thread_id
@@ -2150,14 +2956,155 @@ async function startServer() {
       { message: userMsg }
     );
 
-    const run = await executeRun(
+    if (body.sync === true) {
+      const run = await executeRun(
+        agent,
+        thread.id,
+        dryRun ? "dry_run" : "manual",
+        correlation,
+        { dryRun, prompt: triggerPrompt }
+      );
+      res.json(run);
+      return;
+    }
+
+    const run = startRunAsync(
       agent,
       thread.id,
       dryRun ? "dry_run" : "manual",
       correlation,
       { dryRun, prompt: triggerPrompt }
     );
-    res.json(run);
+    res.status(202).json(run);
+  });
+
+  // Cancel an active run and cascade cancellation to all active child sub-agents
+  app.post("/api/runs/:id/cancel", (req, res) => {
+    const runId = req.params.id;
+    const reason =
+      String((req.body as { reason?: string })?.reason ?? "").trim() || "Stopped by user.";
+    const targetRun = runs.find((r) => r.id === runId);
+    if (!targetRun) {
+      res.status(404).json({ error: `run \`${runId}\` not found` });
+      return;
+    }
+    const result = cancelRunTree(runId, reason);
+    res.json({
+      run_id: runId,
+      status: targetRun.status,
+      ...result,
+    });
+  });
+
+  // Standard A2A Discovery & Agent Cards
+  app.get("/.well-known/agent.json", (req, res) => {
+    const orchestrator = agents.get("jarvis") ?? Array.from(agents.values())[0];
+    if (!orchestrator) {
+      res.status(404).json({ error: "No agents loaded" });
+      return;
+    }
+    const baseUrl = `${req.protocol}://${req.get("host")}`;
+    res.json(buildAgentCard(orchestrator, baseUrl));
+  });
+
+  app.get("/api/a2a/agents", (req, res) => {
+    const baseUrl = `${req.protocol}://${req.get("host")}`;
+    const cards = Array.from(agents.values())
+      .filter((a) => a.meta.enabled)
+      .sort((a, b) => (a.meta.id === "jarvis" ? -1 : b.meta.id === "jarvis" ? 1 : a.meta.id.localeCompare(b.meta.id)))
+      .map((a) => buildAgentCard(a, baseUrl));
+    res.json(cards);
+  });
+
+  app.get("/api/a2a/tasks", (req, res) => {
+    const correlationId = typeof req.query.correlation_id === "string" ? req.query.correlation_id : null;
+    const list = Array.from(a2aTasks.values())
+      .filter((t) => (!correlationId ? true : t.correlation_id === correlationId))
+      .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+    res.json(list);
+  });
+
+  // A2A JSON-RPC 2.0 endpoint (tasks/send, tasks/get, tasks/cancel)
+  app.post("/api/a2a/rpc", async (req, res) => {
+    const { id = null, method, params = {} } = (req.body ?? {}) as {
+      jsonrpc?: string;
+      id?: string | number | null;
+      method?: string;
+      params?: Record<string, unknown>;
+    };
+
+    if (method === "tasks/get") {
+      const taskId = String(params.id ?? "");
+      const task = a2aTasks.get(taskId);
+      if (!task) {
+        res.json({ jsonrpc: "2.0", id, error: { code: -32001, message: `Task ${taskId} not found` } });
+        return;
+      }
+      res.json({ jsonrpc: "2.0", id, result: task });
+      return;
+    }
+
+    if (method === "tasks/cancel") {
+      const taskId = String(params.id ?? "");
+      const task = a2aTasks.get(taskId);
+      if (!task) {
+        res.json({ jsonrpc: "2.0", id, error: { code: -32001, message: `Task ${taskId} not found` } });
+        return;
+      }
+      const targetRunId = task.child_run_id ?? task.parent_run_id;
+      const canceled = targetRunId ? cancelRunTree(targetRunId, "Canceled via A2A tasks/cancel") : null;
+      res.json({ jsonrpc: "2.0", id, result: { task: a2aTasks.get(taskId), canceled } });
+      return;
+    }
+
+    if (method === "tasks/send") {
+      const agentId = String(params.agent_id ?? "jarvis");
+      const agent = agents.get(agentId);
+      if (!agent) {
+        res.json({ jsonrpc: "2.0", id, error: { code: -32602, message: `Agent ${agentId} not found` } });
+        return;
+      }
+      const messageText = String(params.message ?? params.task ?? "").trim();
+      if (!messageText) {
+        res.json({ jsonrpc: "2.0", id, error: { code: -32602, message: "`message` is required" } });
+        return;
+      }
+      const thread = getOrCreateDefaultThread(agent);
+      const correlation = rootCorrelation();
+      const userMsg = appendMessage(thread.id, "user", messageText);
+      publishEvent(`thread.${thread.id}.message`, "message_posted", agent.meta.id, thread.id, null, correlation, {
+        message: userMsg,
+      });
+      const task: A2ATaskRecord = {
+        id: crypto.randomUUID(),
+        protocol: "a2a/1.0",
+        correlation_id: correlation.correlation_id,
+        parent_run_id: null,
+        parent_thread_id: null,
+        child_run_id: null,
+        from_agent: "external_a2a_client",
+        to_agent: agent.meta.id,
+        to_agent_name: agent.meta.name,
+        target_thread_id: thread.id,
+        task: messageText,
+        state: "submitted",
+        status_message: "Submitted via A2A RPC",
+        steps: [],
+        created_at: nowIso(),
+        updated_at: nowIso(),
+        finished_at: null,
+      };
+      emitA2ATaskUpdate(task, correlation);
+      const run = startRunAsync(agent, thread.id, "a2a:rpc", correlation, {
+        prompt: messageText,
+        a2aTask: task,
+      });
+      task.child_run_id = run.id;
+      res.json({ jsonrpc: "2.0", id, result: task });
+      return;
+    }
+
+    res.json({ jsonrpc: "2.0", id, error: { code: -32601, message: `Unsupported A2A method: ${method}` } });
   });
 
   // Replay an existing run (defaults to dry_run: true)
@@ -2237,6 +3184,7 @@ async function startServer() {
     };
     threads.set(thread.id, thread);
     messagesByThread.set(thread.id, []);
+    schedulePersistState();
 
     publishEvent(
       `thread.${thread.id}.created`,
@@ -2269,7 +3217,12 @@ async function startServer() {
       return;
     }
 
-    const body = (req.body ?? {}) as { content?: string; dry_run?: boolean; attachments?: unknown };
+    const body = (req.body ?? {}) as {
+      content?: string;
+      dry_run?: boolean;
+      sync?: boolean;
+      attachments?: unknown;
+    };
     const attachments = sanitizeIncomingAttachments(body.attachments);
     const rawContent = String(body.content ?? "").trim();
     const content =
@@ -2292,11 +3245,20 @@ async function startServer() {
       { message: msg }
     );
 
-    const run = await executeRun(agent, thread.id, "user_reply", correlation, {
+    if (body.sync === true) {
+      const run = await executeRun(agent, thread.id, "user_reply", correlation, {
+        dryRun,
+        prompt: content,
+      });
+      res.json(run);
+      return;
+    }
+
+    const run = startRunAsync(agent, thread.id, "user_reply", correlation, {
       dryRun,
       prompt: content,
     });
-    res.json(run);
+    res.status(202).json(run);
   });
 
   // List approvals
@@ -2418,10 +3380,29 @@ async function startServer() {
         parentRun.status = "completed";
         parentRun.finished_at = nowIso();
       }
+      schedulePersistState();
 
       await executeRun(agent, record.thread_id, "approval_resumed", correlation, {
         parentRunId: record.run_id,
       });
+
+      // If this approval was bubbled into Jarvis from a sub-agent, sync outcome back to Jarvis chat
+      if (record.parent_thread_id && record.parent_thread_id !== record.thread_id) {
+        const bubbleMsg = appendMessage(
+          record.parent_thread_id,
+          "assistant",
+          `**Approved sub-agent action** (\`${agent.meta.name}\` → \`${record.tool_name}\`):\n${summary}`
+        );
+        publishEvent(
+          `thread.${record.parent_thread_id}.message`,
+          "message_posted",
+          "jarvis",
+          record.parent_thread_id,
+          record.run_id,
+          correlation,
+          { message: bubbleMsg }
+        );
+      }
     } else {
       const reasonTxt = note || "Rejected by user";
       const rejectMsg = appendMessage(
@@ -2433,6 +3414,7 @@ async function startServer() {
         parentRun.status = "completed";
         parentRun.finished_at = nowIso();
       }
+      schedulePersistState();
       publishEvent(
         `thread.${record.thread_id}.message`,
         "message_posted",
@@ -2442,6 +3424,22 @@ async function startServer() {
         correlation,
         { message: rejectMsg }
       );
+      if (record.parent_thread_id && record.parent_thread_id !== record.thread_id) {
+        const bubbleReject = appendMessage(
+          record.parent_thread_id,
+          "assistant",
+          `**Rejected sub-agent action** (\`${record.agent_id}\` → \`${record.tool_name}\`): ${reasonTxt}`
+        );
+        publishEvent(
+          `thread.${record.parent_thread_id}.message`,
+          "message_posted",
+          "jarvis",
+          record.parent_thread_id,
+          record.run_id,
+          correlation,
+          { message: bubbleReject }
+        );
+      }
     }
 
     res.json({ ...record, created_rule: createdRule });
@@ -2462,6 +3460,7 @@ async function startServer() {
       res.status(404).json({ error: "Rule not found" });
       return;
     }
+    schedulePersistState();
     res.json({ deleted: true, id: req.params.id });
   });
 
@@ -2520,6 +3519,7 @@ async function startServer() {
       return;
     }
     memoryEntries.splice(idx, 1);
+    schedulePersistState();
     res.json({ deleted: true, id: req.params.id });
   });
 

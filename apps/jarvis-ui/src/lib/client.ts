@@ -1,4 +1,6 @@
 import type {
+  A2AAgentCard,
+  A2ATaskRecord,
   AgentRawResponse,
   AgentSummary,
   ApprovalRecord,
@@ -100,6 +102,30 @@ export class JarvisClient {
       method: "POST",
       body: JSON.stringify({ dry_run: dryRun }),
     });
+  }
+
+  cancelRun(
+    runId: string,
+    reason?: string
+  ): Promise<{
+    run_id: string;
+    status: string;
+    canceled_run_ids: string[];
+    canceled_task_ids: string[];
+  }> {
+    return this.request(`/api/runs/${encodeURIComponent(runId)}/cancel`, {
+      method: "POST",
+      body: JSON.stringify({ reason }),
+    });
+  }
+
+  listA2ATasks(correlationId?: string): Promise<A2ATaskRecord[]> {
+    const qs = correlationId ? `?correlation_id=${encodeURIComponent(correlationId)}` : "";
+    return this.request(`/api/a2a/tasks${qs}`);
+  }
+
+  listA2AAgents(): Promise<A2AAgentCard[]> {
+    return this.request("/api/a2a/agents");
   }
 
   listThreads(): Promise<ThreadRecord[]> {

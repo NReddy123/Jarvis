@@ -11,6 +11,7 @@ import { ThreadChat } from "./components/ThreadChat";
 import { TraceGraph } from "./components/TraceGraph";
 import { jarvisClient, type ApprovalDecisionPayload } from "./lib/client";
 import type {
+  A2ATaskRecord,
   AgentSummary,
   ApprovalRecord,
   BusEvent,
@@ -59,11 +60,13 @@ export const App: React.FC = () => {
   const [rules, setRules] = useState<StandingRule[]>([]);
   const [events, setEvents] = useState<BusEvent[]>([]);
   const [runs, setRuns] = useState<RunRecord[]>([]);
+  const [a2aTasks, setA2aTasks] = useState<A2ATaskRecord[]>([]);
   const [traces, setTraces] = useState<CorrelationTrace[]>([]);
   const [memories, setMemories] = useState<MemoryRecord[]>([]);
   const [integrations, setIntegrations] = useState<McpIntegration[]>([]);
   const [metrics, setMetrics] = useState<EvaluatorMetrics | null>(null);
   const [sending, setSending] = useState(false);
+  const [cancellingRunId, setCancellingRunId] = useState<string | null>(null);
   const [replayingRunId, setReplayingRunId] = useState<string | null>(null);
 
   // Sync responsive breakpoints on resize
@@ -103,6 +106,7 @@ export const App: React.FC = () => {
         ruleList,
         eventList,
         runList,
+        a2aTaskList,
         traceList,
         memoryList,
         mcpList,
@@ -115,6 +119,7 @@ export const App: React.FC = () => {
         jarvisClient.listStandingRules(),
         jarvisClient.listEvents(),
         jarvisClient.listRuns(),
+        jarvisClient.listA2ATasks(),
         jarvisClient.listTraces(),
         jarvisClient.listMemory(),
         jarvisClient.listMcpIntegrations(),
@@ -127,14 +132,23 @@ export const App: React.FC = () => {
       setRules(ruleList);
       setEvents(eventList);
       setRuns(runList);
+      setA2aTasks(a2aTaskList);
       setTraces(traceList);
       setMemories(memoryList);
       setIntegrations(mcpList);
       setMetrics(metricsData);
-      setSelectedThreadId((prev) => prev ?? threadList[0]?.id ?? null);
+      setSelectedThreadId((prev) => {
+        if (prev && threadList.some((t) => t.id === prev)) return prev;
+        return threadList.find((t) => t.agent_id === "jarvis")?.id ?? threadList[0]?.id ?? null;
+      });
       setSecondaryThreadId((prev) => {
         if (prev && threadList.some((t) => t.id === prev)) return prev;
-        return threadList[1]?.id ?? threadList[0]?.id ?? null;
+        return (
+          threadList.find((t) => t.agent_id !== "jarvis")?.id ??
+          threadList[1]?.id ??
+          threadList[0]?.id ??
+          null
+        );
       });
     } catch {
       setConnected(false);
@@ -178,7 +192,20 @@ export const App: React.FC = () => {
     void refreshAll();
     const disconnect = jarvisClient.connectEventStream(
       (evt) => {
-        setEvents((prev) => [evt, ...prev].slice(0, 100));
+        setEvents((prev) => [evt, ...prev].slice(0, 120));
+        if (evt.kind === "a2a_task_updated") {
+          const payload = evt.payload as { task?: A2ATaskRecord } | null;
+          if (payload?.task) {
+            const incoming = payload.task;
+            setA2aTasks((prev) => {
+              const idx = prev.findIndex((t) => t.id === incoming.id);
+              if (idx === -1) return [incoming, ...prev];
+              const next = prev.slice();
+              next[idx] = incoming;
+              return next;
+            });
+          }
+        }
         void refreshAll();
       },
       (isConnected) => {
@@ -231,10 +258,11 @@ export const App: React.FC = () => {
     if (isMobile) setSidebarOpen(false);
     try {
       const run = await jarvisClient.triggerAgent(agentId, undefined, undefined, dryRun);
+      setRuns((prev) => [run, ...prev.filter((r) => r.id !== run.id)]);
       setSelectedThreadId(run.thread_id);
       setActiveTab("chat");
-      await refreshAll();
-      await refreshMessages(run.thread_id, false);
+      void refreshAll();
+      void refreshMessages(run.thread_id, false);
     } finally {
       setSending(false);
     }
@@ -248,14 +276,29 @@ export const App: React.FC = () => {
   ) => {
     setSending(true);
     try {
-      await jarvisClient.postMessage(threadId, content, dryRun, attachments);
+      const run = await jarvisClient.postMessage(threadId, content, dryRun, attachments);
+      setRuns((prev) => [run, ...prev.filter((r) => r.id !== run.id)]);
+      void refreshAll();
+      void refreshMessages(selectedThreadId, false);
+      if (splitMode && secondaryThreadId) {
+        void refreshMessages(secondaryThreadId, true);
+      }
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleCancelRun = async (runId: string) => {
+    setCancellingRunId(runId);
+    try {
+      await jarvisClient.cancelRun(runId, "Stopped by user.");
       await refreshAll();
       await refreshMessages(selectedThreadId, false);
       if (splitMode && secondaryThreadId) {
         await refreshMessages(secondaryThreadId, true);
       }
     } finally {
-      setSending(false);
+      setCancellingRunId(null);
     }
   };
 
@@ -315,8 +358,16 @@ export const App: React.FC = () => {
   const selectedThread = threads.find((t) => t.id === selectedThreadId) ?? null;
   const secondaryThread = threads.find((t) => t.id === secondaryThreadId) ?? null;
   const pendingApprovals = approvals.filter((a) => a.status === "pending");
-  const primaryPending = pendingApprovals.filter((a) => a.thread_id === selectedThreadId);
-  const secondaryPending = pendingApprovals.filter((a) => a.thread_id === secondaryThreadId);
+  const primaryPending = pendingApprovals.filter(
+    (a) => a.thread_id === selectedThreadId || a.parent_thread_id === selectedThreadId
+  );
+  const secondaryPending = pendingApprovals.filter(
+    (a) => a.thread_id === secondaryThreadId || a.parent_thread_id === secondaryThreadId
+  );
+  const primaryActiveRun =
+    runs.find((r) => r.thread_id === selectedThreadId && r.status === "running") ?? null;
+  const secondaryActiveRun =
+    runs.find((r) => r.thread_id === secondaryThreadId && r.status === "running") ?? null;
 
   const showDrawerScrim =
     (isMobile && (sidebarOpen || inspectorOpen)) || (isCompact && !isMobile && inspectorOpen);
@@ -436,6 +487,12 @@ export const App: React.FC = () => {
                 messages={messages}
                 pendingApprovals={primaryPending}
                 sending={sending}
+                activeRun={primaryActiveRun}
+                liveTasks={a2aTasks}
+                liveEvents={events}
+                cancelling={Boolean(primaryActiveRun && cancellingRunId === primaryActiveRun.id)}
+                onCancelRun={handleCancelRun}
+                onOpenThread={handleSelectThread}
                 onSendMessage={handleSendMessage}
                 onTriggerAgent={handleTriggerAgent}
                 onDecideApproval={handleDecideApproval}
@@ -451,6 +508,12 @@ export const App: React.FC = () => {
                   messages={secondaryMessages}
                   pendingApprovals={secondaryPending}
                   sending={sending}
+                  activeRun={secondaryActiveRun}
+                  liveTasks={a2aTasks}
+                  liveEvents={events}
+                  cancelling={Boolean(secondaryActiveRun && cancellingRunId === secondaryActiveRun.id)}
+                  onCancelRun={handleCancelRun}
+                  onOpenThread={handleSelectThread}
                   onSendMessage={handleSendMessage}
                   onTriggerAgent={handleTriggerAgent}
                   onDecideApproval={handleDecideApproval}

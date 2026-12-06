@@ -64,6 +64,8 @@ export interface ApprovalRecord {
   id: string;
   run_id: string;
   thread_id: string;
+  parent_thread_id?: string | null;
+  correlation_id?: string | null;
   agent_id: string;
   tool_name: string;
   tool_args: unknown;
@@ -111,12 +113,70 @@ export interface RunRecord {
   trigger_source: string;
   dry_run?: boolean;
   prompt?: string | null;
-  status: "running" | "waiting_approval" | "waiting_auth" | "completed" | "failed";
+  status: "running" | "waiting_approval" | "waiting_auth" | "completed" | "canceled" | "failed";
   steps_taken: number;
   duration_ms?: number | null;
   error?: string | null;
   started_at: string;
   finished_at?: string | null;
+}
+
+export type A2ATaskState =
+  | "submitted"
+  | "working"
+  | "input-required"
+  | "completed"
+  | "canceled"
+  | "failed";
+
+export interface A2ATaskStep {
+  id: string;
+  label: string;
+  status: "running" | "ok" | "err" | "waiting";
+  tool_name?: string;
+  started_at: string;
+  finished_at?: string | null;
+}
+
+export interface A2ATaskRecord {
+  id: string;
+  protocol: "a2a/1.0";
+  correlation_id: string;
+  parent_run_id: string | null;
+  parent_thread_id: string | null;
+  child_run_id: string | null;
+  from_agent: string;
+  to_agent: string;
+  to_agent_name: string;
+  target_thread_id: string;
+  task: string;
+  state: A2ATaskState;
+  status_message: string;
+  steps: A2ATaskStep[];
+  pending_approval_id?: string | null;
+  created_at: string;
+  updated_at: string;
+  finished_at?: string | null;
+}
+
+export interface A2AAgentCard {
+  id: string;
+  name: string;
+  description: string;
+  version: string;
+  protocolVersion: string;
+  url: string;
+  capabilities: {
+    streaming: boolean;
+    pushNotifications: boolean;
+    stateTransitionHistory: boolean;
+  };
+  skills: Array<{
+    id: string;
+    name: string;
+    description: string;
+    tags: string[];
+  }>;
 }
 
 export interface CorrelationTrace {

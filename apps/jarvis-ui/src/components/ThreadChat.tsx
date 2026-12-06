@@ -1,12 +1,16 @@
 import React, { useEffect, useRef, useState } from "react";
 import type { ApprovalDecisionPayload } from "../lib/client";
 import type {
+  A2ATaskRecord,
   ApprovalRecord,
+  BusEvent,
   ImageAttachment,
   MessageRecord,
+  RunRecord,
   ThreadRecord,
 } from "../types/jarvis";
 import { ApprovalCard } from "./ApprovalCard";
+import { LiveActivityCard } from "./LiveActivityCard";
 import { MarkdownBody } from "./MarkdownBody";
 import { ToolStepCard } from "./ToolStepCard";
 
@@ -15,6 +19,12 @@ interface ThreadChatProps {
   messages: MessageRecord[];
   pendingApprovals: ApprovalRecord[];
   sending: boolean;
+  activeRun?: RunRecord | null;
+  liveTasks?: A2ATaskRecord[];
+  liveEvents?: BusEvent[];
+  cancelling?: boolean;
+  onCancelRun?: (runId: string) => Promise<void>;
+  onOpenThread?: (threadId: string) => void;
   onSendMessage: (
     threadId: string,
     content: string,
@@ -75,6 +85,12 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
   messages,
   pendingApprovals,
   sending,
+  activeRun = null,
+  liveTasks = [],
+  liveEvents = [],
+  cancelling = false,
+  onCancelRun,
+  onOpenThread,
   onSendMessage,
   onTriggerAgent,
   onDecideApproval,
@@ -95,10 +111,11 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
 
   const bottomRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const isBusy = sending || Boolean(activeRun);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages.length, pendingApprovals.length]);
+  }, [messages.length, pendingApprovals.length, activeRun?.id, liveTasks.length]);
 
   useEffect(() => {
     if (!lightboxImage) return;
@@ -176,7 +193,7 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!thread || sending) return;
+    if (!thread || isBusy) return;
     const text = draft.trim();
     if (!text && pendingImages.length === 0) return;
 
@@ -282,19 +299,31 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
           <button
             type="button"
             className="btn-ghost btn-xs"
-            disabled={sending}
+            disabled={isBusy}
             onClick={() => onTriggerAgent(thread.agent_id, true)}
           >
             Dry Run
           </button>
-          <button
-            type="button"
-            className="btn-primary btn-xs-pad"
-            disabled={sending}
-            onClick={() => onTriggerAgent(thread.agent_id, false)}
-          >
-            {sending ? "Running..." : "Run"}
-          </button>
+          {activeRun && onCancelRun ? (
+            <button
+              type="button"
+              className="btn-stop btn-xs-pad"
+              disabled={cancelling}
+              onClick={() => void onCancelRun(activeRun.id)}
+              title="Stop active run and all sub-agents"
+            >
+              {cancelling ? "Stopping..." : "■ Stop"}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn-primary btn-xs-pad"
+              disabled={isBusy}
+              onClick={() => onTriggerAgent(thread.agent_id, false)}
+            >
+              {isBusy ? "Running..." : "Run"}
+            </button>
+          )}
         </div>
       </header>
 
@@ -358,10 +387,29 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
             item={approval}
             variant="inline"
             onDecide={onDecideApproval}
+            onJumpToThread={
+              approval.parent_thread_id && approval.parent_thread_id !== approval.thread_id
+                ? onOpenThread
+                : undefined
+            }
           />
         ))}
 
-        {messages.length === 0 && pendingApprovals.length === 0 && (
+        {activeRun && (
+          <LiveActivityCard
+            activeRun={activeRun}
+            agentTitle={thread.title}
+            tasks={liveTasks}
+            threadEvents={liveEvents}
+            cancelling={cancelling}
+            onCancel={(runId) => {
+              if (onCancelRun) void onCancelRun(runId);
+            }}
+            onOpenThread={onOpenThread}
+          />
+        )}
+
+        {messages.length === 0 && pendingApprovals.length === 0 && !activeRun && (
           <div className="empty-state-box">
             No activity in this session yet. Click <strong>Run</strong>, paste or attach a
             screenshot for visual inspection, or type an instruction below.
@@ -438,19 +486,34 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
           </label>
           <input
             type="text"
-            placeholder={`Message ${thread.title} or paste screenshot (Ctrl+V)...`}
+            placeholder={
+              activeRun
+                ? `${thread.title} is running — click Stop to cancel...`
+                : `Message ${thread.title} or paste screenshot (Ctrl+V)...`
+            }
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
             onPaste={handlePaste}
-            disabled={sending}
+            disabled={isBusy}
           />
-          <button
-            type="submit"
-            className="btn-primary"
-            disabled={sending || (!draft.trim() && pendingImages.length === 0)}
-          >
-            {sending ? "Running..." : "Send"}
-          </button>
+          {activeRun && onCancelRun ? (
+            <button
+              type="button"
+              className="btn-stop"
+              disabled={cancelling}
+              onClick={() => void onCancelRun(activeRun.id)}
+            >
+              {cancelling ? "Stopping..." : "■ Stop"}
+            </button>
+          ) : (
+            <button
+              type="submit"
+              className="btn-primary"
+              disabled={isBusy || (!draft.trim() && pendingImages.length === 0)}
+            >
+              {isBusy ? "Running..." : "Send"}
+            </button>
+          )}
         </div>
       </form>
 

@@ -60,11 +60,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
         )
       : agents;
 
+    const orchestrators: AgentSummary[] = [];
     const needsAttention: AgentSummary[] = [];
     const activeRunning: AgentSummary[] = [];
     const readyScheduled: AgentSummary[] = [];
 
     for (const agent of filtered) {
+      if (agent.id === "jarvis") {
+        orchestrators.push(agent);
+        continue;
+      }
+
       const pendingCount = approvals.filter(
         (a) => a.agent_id === agent.id && a.status === "pending"
       ).length;
@@ -83,7 +89,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       }
     }
 
-    return { needsAttention, activeRunning, readyScheduled };
+    return { orchestrators, needsAttention, activeRunning, readyScheduled };
   }, [agents, approvals, runs, filter]);
 
   const renderAgentCard = (agent: AgentSummary) => {
@@ -203,6 +209,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
       </div>
 
       <div className="sidebar-scroll">
+        {grouped.orchestrators.length > 0 && (
+          <div className="session-group">
+            <div className="section-label">ORCHESTRATOR</div>
+            <div className="agent-list">{grouped.orchestrators.map(renderAgentCard)}</div>
+          </div>
+        )}
+
         {grouped.needsAttention.length > 0 && (
           <div className="session-group">
             <div className="section-label section-label-warn">
@@ -221,7 +234,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
         <div className="session-group">
           <div className="section-label">
-            SESSIONS ({grouped.readyScheduled.length})
+            SPECIALISTS ({grouped.readyScheduled.length})
           </div>
           <div className="agent-list">
             {grouped.readyScheduled.map(renderAgentCard)}

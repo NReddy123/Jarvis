@@ -24,6 +24,20 @@ function summarizeToolOutcome(content: string): { status: "ok" | "err" | "dry"; 
       return { status: "err", summary: parsed.error ? parsed.error.slice(0, 80) : "failed" };
     }
     if (parsed.result && typeof parsed.result === "object") {
+      if ("delegated_to" in parsed.result) {
+        const target = String(parsed.result.agent_name ?? parsed.result.delegated_to);
+        const st = String(parsed.result.status ?? "completed");
+        return {
+          status: st === "failed" ? "err" : st === "waiting_approval" ? "dry" : "ok",
+          summary: `delegated → ${target} (${st})`,
+        };
+      }
+      if ("specialists" in parsed.result && Array.isArray(parsed.result.specialists)) {
+        return {
+          status: "ok",
+          summary: `${parsed.result.specialists.length} specialists available`,
+        };
+      }
       if ("submitted" in parsed.result && parsed.result.submitted === false) {
         return { status: "err", summary: "not submitted (no live browser)" };
       }

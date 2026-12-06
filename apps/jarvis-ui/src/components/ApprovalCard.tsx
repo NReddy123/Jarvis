@@ -65,12 +65,17 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({
     }
   };
 
+  const isBubbled = Boolean(item.parent_thread_id && item.parent_thread_id !== item.thread_id);
+
   return (
     <div className={`approval-card ${variant === "inline" ? "approval-card-inline" : ""}`}>
       <div className="approval-header">
         <div className="inline-actions">
-          <span className="approval-kicker">APPROVAL REQUIRED</span>
+          <span className="approval-kicker">
+            {isBubbled ? "SUB-AGENT APPROVAL REQUIRED" : "APPROVAL REQUIRED"}
+          </span>
           <span className="tool-tag">{item.tool_name}</span>
+          {isBubbled && <span className="approval-delegated-via">via {item.agent_id}</span>}
         </div>
         <div className="inline-actions">
           {onJumpToThread && (
@@ -82,7 +87,7 @@ export const ApprovalCard: React.FC<ApprovalCardProps> = ({
               {item.agent_id} ↗
             </button>
           )}
-          {!onJumpToThread && <span className="muted">{item.agent_id}</span>}
+          {!onJumpToThread && !isBubbled && <span className="muted">{item.agent_id}</span>}
           <button type="button" className="btn-ghost btn-xs" onClick={toggleEdit}>
             {editing ? "Cancel Edit" : "Edit JSON"}
           </button>
