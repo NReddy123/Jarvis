@@ -13,6 +13,7 @@ interface ActivityRailProps {
   pendingApprovalCount: number;
   inspectorOpen: boolean;
   sidebarOpen: boolean;
+  isMobile: boolean;
   onSelectTab: (tab: WorkspaceTab) => void;
   onOpenPalette: () => void;
   onToggleInspector: () => void;
@@ -24,6 +25,7 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({
   pendingApprovalCount,
   inspectorOpen,
   sidebarOpen,
+  isMobile,
   onSelectTab,
   onOpenPalette,
   onToggleInspector,
@@ -38,7 +40,13 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({
           title="Agent Sessions (Threads)"
           aria-label="Agent Sessions"
           onClick={() => {
-            if (activeTab === "chat") {
+            if (isMobile) {
+              if (activeTab === "chat") {
+                onToggleSidebar();
+              } else {
+                onSelectTab("chat");
+              }
+            } else if (activeTab === "chat") {
               onToggleSidebar();
             } else {
               onSelectTab("chat");
@@ -49,6 +57,7 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
             <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
           </svg>
+          <span className="rail-mobile-label">Sessions</span>
         </button>
 
         <button
@@ -67,6 +76,7 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({
               {pendingApprovalCount}
             </span>
           )}
+          <span className="rail-mobile-label">Approvals</span>
         </button>
 
         <button
@@ -83,6 +93,7 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({
             <path d="M9 6h6" />
             <path d="M6 9v3a6 6 0 0 0 6 6h3" />
           </svg>
+          <span className="rail-mobile-label">Trace</span>
         </button>
 
         <button
@@ -96,6 +107,7 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({
             <polyline points="16 18 22 12 16 6" />
             <polyline points="8 6 2 12 8 18" />
           </svg>
+          <span className="rail-mobile-label">Studio</span>
         </button>
 
         <button
@@ -110,6 +122,7 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({
             <path d="M3 5v14a9 3 0 0 0 18 0V5" />
             <path d="M3 12a9 3 0 0 0 18 0" />
           </svg>
+          <span className="rail-mobile-label">Memory</span>
         </button>
 
         <button
@@ -125,10 +138,11 @@ export const ActivityRail: React.FC<ActivityRailProps> = ({
             <rect x="14" y="14" width="7" height="7" rx="1" />
             <rect x="3" y="14" width="7" height="7" rx="1" />
           </svg>
+          <span className="rail-mobile-label">MCP</span>
         </button>
       </div>
 
-      <div className="rail-group">
+      <div className="rail-group rail-group-desktop-only">
         <button
           type="button"
           className="rail-btn"

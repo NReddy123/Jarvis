@@ -24,10 +24,24 @@ import type {
   ThreadRecord,
 } from "./types/jarvis";
 
+function getViewportMode() {
+  if (typeof window === "undefined") {
+    return { isMobile: false, isCompact: false };
+  }
+  return {
+    isMobile: window.innerWidth < 768,
+    isCompact: window.innerWidth < 1100,
+  };
+}
+
 export const App: React.FC = () => {
+  const initialVp = getViewportMode();
+  const [isMobile, setIsMobile] = useState(initialVp.isMobile);
+  const [isCompact, setIsCompact] = useState(initialVp.isCompact);
+
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("chat");
-  const [sidebarOpen, setSidebarOpen] = useState(true);
-  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [sidebarOpen, setSidebarOpen] = useState(!initialVp.isMobile);
+  const [inspectorOpen, setInspectorOpen] = useState(!initialVp.isCompact);
   const [splitMode, setSplitMode] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
 
@@ -50,6 +64,33 @@ export const App: React.FC = () => {
   const [metrics, setMetrics] = useState<EvaluatorMetrics | null>(null);
   const [sending, setSending] = useState(false);
   const [replayingRunId, setReplayingRunId] = useState<string | null>(null);
+
+  // Sync responsive breakpoints on resize
+  useEffect(() => {
+    const mobileMq = window.matchMedia("(max-width: 767px)");
+    const compactMq = window.matchMedia("(max-width: 1099px)");
+
+    const sync = () => {
+      const mobile = mobileMq.matches;
+      const compact = compactMq.matches;
+      setIsMobile(mobile);
+      setIsCompact(compact);
+      if (mobile) {
+        setSidebarOpen(false);
+        setInspectorOpen(false);
+        setSplitMode(false);
+      } else if (compact) {
+        setInspectorOpen(false);
+      }
+    };
+
+    mobileMq.addEventListener("change", sync);
+    compactMq.addEventListener("change", sync);
+    return () => {
+      mobileMq.removeEventListener("change", sync);
+      compactMq.removeEventListener("change", sync);
+    };
+  }, []);
 
   const refreshAll = useCallback(async () => {
     try {
@@ -123,11 +164,14 @@ export const App: React.FC = () => {
       } else if ((e.metaKey || e.ctrlKey) && e.key === "\\") {
         e.preventDefault();
         setInspectorOpen((prev) => !prev);
+      } else if (e.key === "Escape" && (isMobile || isCompact)) {
+        if (inspectorOpen) setInspectorOpen(false);
+        if (isMobile && sidebarOpen) setSidebarOpen(false);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [isMobile, isCompact, inspectorOpen, sidebarOpen]);
 
   useEffect(() => {
     void refreshAll();
@@ -156,13 +200,26 @@ export const App: React.FC = () => {
     }
   }, [splitMode, secondaryThreadId, events.length, refreshMessages]);
 
+  const handleSelectTab = (tab: WorkspaceTab) => {
+    setActiveTab(tab);
+    if (isMobile) {
+      setSidebarOpen(false);
+      setInspectorOpen(false);
+    }
+  };
+
   const handleSelectThread = (threadId: string) => {
     setSelectedThreadId(threadId);
     setActiveTab("chat");
+    if (isMobile) {
+      setSidebarOpen(false);
+      setInspectorOpen(false);
+    }
   };
 
   const handleTriggerAgent = async (agentId: string, dryRun = false) => {
     setSending(true);
+    if (isMobile) setSidebarOpen(false);
     try {
       const run = await jarvisClient.triggerAgent(agentId, undefined, undefined, dryRun);
       setSelectedThreadId(run.thread_id);
@@ -227,6 +284,7 @@ export const App: React.FC = () => {
   };
 
   const handleToggleSplit = () => {
+    if (isMobile) return;
     setSplitMode((prev) => {
       const next = !prev;
       if (next) {
@@ -246,21 +304,97 @@ export const App: React.FC = () => {
   const primaryPending = pendingApprovals.filter((a) => a.thread_id === selectedThreadId);
   const secondaryPending = pendingApprovals.filter((a) => a.thread_id === secondaryThreadId);
 
+  const showDrawerScrim =
+    (isMobile && (sidebarOpen || inspectorOpen)) || (isCompact && !isMobile && inspectorOpen);
+
   return (
     <div
       className={`shell ${sidebarOpen ? "" : "sidebar-collapsed"} ${
         inspectorOpen ? "" : "inspector-collapsed"
-      }`}
+      } ${isCompact ? "is-compact" : ""} ${isMobile ? "is-mobile" : ""}`}
     >
+      {isMobile && (
+        <header className="mobile-topbar">
+          <button
+            type="button"
+            className="mobile-icon-btn"
+            aria-label="Open agent sessions"
+            onClick={() => {
+              setInspectorOpen(false);
+              setSidebarOpen((prev) => !prev);
+            }}
+          >
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <line x1="3" y1="6" x2="21" y2="6" />
+              <line x1="3" y1="12" x2="21" y2="12" />
+              <line x1="3" y1="18" x2="21" y2="18" />
+            </svg>
+          </button>
+
+          <div className="mobile-topbar-center">
+            <span className={`dot ${connected ? "online" : "offline"}`} />
+            <span className="mobile-topbar-title">
+              {activeTab === "chat" && selectedThread ? selectedThread.title : "JARVIS"}
+            </span>
+          </div>
+
+          <div className="inline-actions">
+            <button
+              type="button"
+              className="mobile-icon-btn"
+              aria-label="Command Palette"
+              onClick={() => setPaletteOpen(true)}
+            >
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <circle cx="11" cy="11" r="8" />
+                <line x1="21" y1="21" x2="16.65" y2="16.65" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              className={`mobile-icon-btn ${inspectorOpen ? "active" : ""}`}
+              aria-label="Toggle telemetry inspector"
+              onClick={() => {
+                setSidebarOpen(false);
+                setInspectorOpen((prev) => !prev);
+              }}
+            >
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <rect x="3" y="3" width="18" height="18" rx="2" />
+                <line x1="15" y1="3" x2="15" y2="21" />
+              </svg>
+            </button>
+          </div>
+        </header>
+      )}
+
+      {showDrawerScrim && (
+        <div
+          className="drawer-scrim"
+          aria-hidden="true"
+          onClick={() => {
+            if (isMobile) setSidebarOpen(false);
+            setInspectorOpen(false);
+          }}
+        />
+      )}
+
       <ActivityRail
         activeTab={activeTab}
         pendingApprovalCount={pendingApprovals.length}
         inspectorOpen={inspectorOpen}
         sidebarOpen={sidebarOpen}
-        onSelectTab={setActiveTab}
+        isMobile={isMobile}
+        onSelectTab={handleSelectTab}
         onOpenPalette={() => setPaletteOpen(true)}
-        onToggleInspector={() => setInspectorOpen((prev) => !prev)}
-        onToggleSidebar={() => setSidebarOpen((prev) => !prev)}
+        onToggleInspector={() => {
+          if (isMobile) setSidebarOpen(false);
+          setInspectorOpen((prev) => !prev);
+        }}
+        onToggleSidebar={() => {
+          if (isMobile) setInspectorOpen(false);
+          setSidebarOpen((prev) => !prev);
+        }}
       />
 
       {sidebarOpen && (
@@ -274,7 +408,7 @@ export const App: React.FC = () => {
           providerName={providerName}
           onSelectThread={handleSelectThread}
           onTriggerAgent={handleTriggerAgent}
-          onOpenStudio={() => setActiveTab("studio")}
+          onOpenStudio={() => handleSelectTab("studio")}
           onOpenPalette={() => setPaletteOpen(true)}
         />
       )}
@@ -282,7 +416,7 @@ export const App: React.FC = () => {
       <main className="center-column">
         <div className="workspace-body">
           {activeTab === "chat" && (
-            <div className={`threads-stage ${splitMode ? "split-active" : ""}`}>
+            <div className={`threads-stage ${splitMode && !isMobile ? "split-active" : ""}`}>
               <ThreadChat
                 thread={selectedThread}
                 messages={messages}
@@ -292,9 +426,9 @@ export const App: React.FC = () => {
                 onTriggerAgent={handleTriggerAgent}
                 onDecideApproval={handleDecideApproval}
                 splitMode={splitMode}
-                onToggleSplit={handleToggleSplit}
+                onToggleSplit={isMobile ? undefined : handleToggleSplit}
               />
-              {splitMode && (
+              {splitMode && !isMobile && (
                 <ThreadChat
                   thread={secondaryThread}
                   messages={secondaryMessages}
@@ -399,7 +533,7 @@ export const App: React.FC = () => {
         agents={agents}
         threads={threads}
         pendingApprovals={pendingApprovals}
-        onNavigate={setActiveTab}
+        onNavigate={handleSelectTab}
         onSelectThread={handleSelectThread}
         onTriggerAgent={handleTriggerAgent}
         onApproveNext={(id) => void handleDecideApproval(id, { approved: true })}
