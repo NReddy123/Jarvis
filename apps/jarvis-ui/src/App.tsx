@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useState } from "react";
+import { ActivityRail, type WorkspaceTab } from "./components/ActivityRail";
 import { AgentStudio } from "./components/AgentStudio";
 import { ApprovalQueue } from "./components/ApprovalQueue";
+import { CommandPalette } from "./components/CommandPalette";
 import { EventStream } from "./components/EventStream";
 import { IntegrationsPanel } from "./components/IntegrationsPanel";
 import { MemoryPanel } from "./components/MemoryPanel";
@@ -22,16 +24,22 @@ import type {
   ThreadRecord,
 } from "./types/jarvis";
 
-type WorkspaceTab = "chat" | "traces" | "studio" | "memory" | "integrations";
-
 export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("chat");
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [splitMode, setSplitMode] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+
   const [connected, setConnected] = useState(false);
   const [providerName, setProviderName] = useState("...");
   const [agents, setAgents] = useState<AgentSummary[]>([]);
   const [threads, setThreads] = useState<ThreadRecord[]>([]);
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
+  const [secondaryThreadId, setSecondaryThreadId] = useState<string | null>(null);
   const [messages, setMessages] = useState<MessageRecord[]>([]);
+  const [secondaryMessages, setSecondaryMessages] = useState<MessageRecord[]>([]);
+
   const [approvals, setApprovals] = useState<ApprovalRecord[]>([]);
   const [rules, setRules] = useState<StandingRule[]>([]);
   const [events, setEvents] = useState<BusEvent[]>([]);
@@ -82,22 +90,43 @@ export const App: React.FC = () => {
       setIntegrations(mcpList);
       setMetrics(metricsData);
       setSelectedThreadId((prev) => prev ?? threadList[0]?.id ?? null);
+      setSecondaryThreadId((prev) => {
+        if (prev && threadList.some((t) => t.id === prev)) return prev;
+        return threadList[1]?.id ?? threadList[0]?.id ?? null;
+      });
     } catch {
       setConnected(false);
     }
   }, []);
 
-  const refreshMessages = useCallback(async (threadId: string | null) => {
+  const refreshMessages = useCallback(async (threadId: string | null, isSecondary = false) => {
     if (!threadId) {
-      setMessages([]);
+      if (isSecondary) setSecondaryMessages([]);
+      else setMessages([]);
       return;
     }
     try {
       const list = await jarvisClient.listMessages(threadId);
-      setMessages(list);
+      if (isSecondary) setSecondaryMessages(list);
+      else setMessages(list);
     } catch {
-      // ignore transient network errors while daemon restarts
+      // ignore transient network errors
     }
+  }, []);
+
+  // Global keyboard shortcuts: Cmd/Ctrl+K (Command Palette), Cmd/Ctrl+\ (Inspector)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen((prev) => !prev);
+      } else if ((e.metaKey || e.ctrlKey) && e.key === "\\") {
+        e.preventDefault();
+        setInspectorOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
   useEffect(() => {
@@ -118,8 +147,14 @@ export const App: React.FC = () => {
   }, [refreshAll]);
 
   useEffect(() => {
-    void refreshMessages(selectedThreadId);
+    void refreshMessages(selectedThreadId, false);
   }, [selectedThreadId, events.length, refreshMessages]);
+
+  useEffect(() => {
+    if (splitMode) {
+      void refreshMessages(secondaryThreadId, true);
+    }
+  }, [splitMode, secondaryThreadId, events.length, refreshMessages]);
 
   const handleSelectThread = (threadId: string) => {
     setSelectedThreadId(threadId);
@@ -133,19 +168,21 @@ export const App: React.FC = () => {
       setSelectedThreadId(run.thread_id);
       setActiveTab("chat");
       await refreshAll();
-      await refreshMessages(run.thread_id);
+      await refreshMessages(run.thread_id, false);
     } finally {
       setSending(false);
     }
   };
 
-  const handleSendMessage = async (content: string, dryRun = false) => {
-    if (!selectedThreadId) return;
+  const handleSendMessage = async (threadId: string, content: string, dryRun = false) => {
     setSending(true);
     try {
-      await jarvisClient.postMessage(selectedThreadId, content, dryRun);
+      await jarvisClient.postMessage(threadId, content, dryRun);
       await refreshAll();
-      await refreshMessages(selectedThreadId);
+      await refreshMessages(selectedThreadId, false);
+      if (splitMode && secondaryThreadId) {
+        await refreshMessages(secondaryThreadId, true);
+      }
     } finally {
       setSending(false);
     }
@@ -157,7 +194,10 @@ export const App: React.FC = () => {
   ) => {
     await jarvisClient.decideApproval(approvalId, payload);
     await refreshAll();
-    await refreshMessages(selectedThreadId);
+    await refreshMessages(selectedThreadId, false);
+    if (splitMode && secondaryThreadId) {
+      await refreshMessages(secondaryThreadId, true);
+    }
   };
 
   const handleRevokeRule = async (ruleId: string) => {
@@ -171,7 +211,7 @@ export const App: React.FC = () => {
       const replayed = await jarvisClient.replayRun(runId, true);
       setSelectedThreadId(replayed.thread_id);
       await refreshAll();
-      await refreshMessages(replayed.thread_id);
+      await refreshMessages(replayed.thread_id, false);
     } finally {
       setReplayingRunId(null);
     }
@@ -186,68 +226,100 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleToggleSplit = () => {
+    setSplitMode((prev) => {
+      const next = !prev;
+      if (next) {
+        setActiveTab("chat");
+        if (!secondaryThreadId || secondaryThreadId === selectedThreadId) {
+          const alt = threads.find((t) => t.id !== selectedThreadId) ?? threads[0];
+          if (alt) setSecondaryThreadId(alt.id);
+        }
+      }
+      return next;
+    });
+  };
+
   const selectedThread = threads.find((t) => t.id === selectedThreadId) ?? null;
+  const secondaryThread = threads.find((t) => t.id === secondaryThreadId) ?? null;
+  const pendingApprovals = approvals.filter((a) => a.status === "pending");
+  const primaryPending = pendingApprovals.filter((a) => a.thread_id === selectedThreadId);
+  const secondaryPending = pendingApprovals.filter((a) => a.thread_id === secondaryThreadId);
 
   return (
-    <div className="shell">
-      <Sidebar
-        agents={agents}
-        threads={threads}
-        selectedThreadId={selectedThreadId}
-        connected={connected}
-        providerName={providerName}
-        onSelectThread={handleSelectThread}
-        onTriggerAgent={handleTriggerAgent}
-        onOpenStudio={() => setActiveTab("studio")}
+    <div
+      className={`shell ${sidebarOpen ? "" : "sidebar-collapsed"} ${
+        inspectorOpen ? "" : "inspector-collapsed"
+      }`}
+    >
+      <ActivityRail
+        activeTab={activeTab}
+        pendingApprovalCount={pendingApprovals.length}
+        inspectorOpen={inspectorOpen}
+        sidebarOpen={sidebarOpen}
+        onSelectTab={setActiveTab}
+        onOpenPalette={() => setPaletteOpen(true)}
+        onToggleInspector={() => setInspectorOpen((prev) => !prev)}
+        onToggleSidebar={() => setSidebarOpen((prev) => !prev)}
       />
 
-      <main className="center-column">
-        <nav className="workspace-nav" aria-label="Workspace views">
-          <button
-            type="button"
-            className={`nav-tab ${activeTab === "chat" ? "active" : ""}`}
-            onClick={() => setActiveTab("chat")}
-          >
-            Threads
-          </button>
-          <button
-            type="button"
-            className={`nav-tab ${activeTab === "traces" ? "active" : ""}`}
-            onClick={() => setActiveTab("traces")}
-          >
-            Workflow Trace ({traces.length})
-          </button>
-          <button
-            type="button"
-            className={`nav-tab ${activeTab === "studio" ? "active" : ""}`}
-            onClick={() => setActiveTab("studio")}
-          >
-            Agent Studio
-          </button>
-          <button
-            type="button"
-            className={`nav-tab ${activeTab === "memory" ? "active" : ""}`}
-            onClick={() => setActiveTab("memory")}
-          >
-            Semantic Memory ({memories.length})
-          </button>
-          <button
-            type="button"
-            className={`nav-tab ${activeTab === "integrations" ? "active" : ""}`}
-            onClick={() => setActiveTab("integrations")}
-          >
-            Integrations & Evals
-          </button>
-        </nav>
+      {sidebarOpen && (
+        <Sidebar
+          agents={agents}
+          threads={threads}
+          runs={runs}
+          approvals={approvals}
+          selectedThreadId={selectedThreadId}
+          connected={connected}
+          providerName={providerName}
+          onSelectThread={handleSelectThread}
+          onTriggerAgent={handleTriggerAgent}
+          onOpenStudio={() => setActiveTab("studio")}
+          onOpenPalette={() => setPaletteOpen(true)}
+        />
+      )}
 
+      <main className="center-column">
         <div className="workspace-body">
           {activeTab === "chat" && (
-            <ThreadChat
-              thread={selectedThread}
-              messages={messages}
-              sending={sending}
-              onSendMessage={handleSendMessage}
-              onTriggerAgent={handleTriggerAgent}
+            <div className={`threads-stage ${splitMode ? "split-active" : ""}`}>
+              <ThreadChat
+                thread={selectedThread}
+                messages={messages}
+                pendingApprovals={primaryPending}
+                sending={sending}
+                onSendMessage={handleSendMessage}
+                onTriggerAgent={handleTriggerAgent}
+                onDecideApproval={handleDecideApproval}
+                splitMode={splitMode}
+                onToggleSplit={handleToggleSplit}
+              />
+              {splitMode && (
+                <ThreadChat
+                  thread={secondaryThread}
+                  messages={secondaryMessages}
+                  pendingApprovals={secondaryPending}
+                  sending={sending}
+                  onSendMessage={handleSendMessage}
+                  onTriggerAgent={handleTriggerAgent}
+                  onDecideApproval={handleDecideApproval}
+                  isSecondaryPane
+                  allThreads={threads}
+                  onChangeThread={setSecondaryThreadId}
+                  onCloseSplit={() => setSplitMode(false)}
+                />
+              )}
+            </div>
+          )}
+
+          {activeTab === "approvals" && (
+            <ApprovalQueue
+              approvals={approvals}
+              rules={rules}
+              fullPage
+              onDecide={handleDecideApproval}
+              onRevokeRule={handleRevokeRule}
+              onOpenThread={handleSelectThread}
             />
           )}
 
@@ -264,7 +336,7 @@ export const App: React.FC = () => {
             <AgentStudio
               agents={agents}
               onSaved={handleStudioSaved}
-              onDryRun={(id) => handleTriggerAgent(id, true)}
+              onOpenThread={handleSelectThread}
             />
           )}
 
@@ -289,19 +361,51 @@ export const App: React.FC = () => {
         </div>
       </main>
 
-      <aside className="right-panel">
-        <ApprovalQueue
-          approvals={approvals}
-          rules={rules}
-          onDecide={handleDecideApproval}
-          onRevokeRule={handleRevokeRule}
-        />
-        <EventStream
-          events={events}
-          runs={runs}
-          onReplayRun={handleReplayRun}
-        />
-      </aside>
+      {inspectorOpen && (
+        <aside className="right-panel">
+          <div className="inspector-header">
+            <span className="section-label" style={{ marginBottom: 0 }}>
+              TRIAGE & TELEMETRY
+            </span>
+            <button
+              type="button"
+              className="btn-ghost btn-xs"
+              title="Collapse Inspector (Cmd/Ctrl + \)"
+              onClick={() => setInspectorOpen(false)}
+            >
+              Hide
+            </button>
+          </div>
+          <ApprovalQueue
+            approvals={approvals}
+            rules={rules}
+            onDecide={handleDecideApproval}
+            onRevokeRule={handleRevokeRule}
+            onOpenThread={handleSelectThread}
+          />
+          <EventStream
+            events={events}
+            runs={runs}
+            activeThreadId={selectedThreadId}
+            activeAgentId={selectedThread?.agent_id ?? null}
+            onReplayRun={handleReplayRun}
+          />
+        </aside>
+      )}
+
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        agents={agents}
+        threads={threads}
+        pendingApprovals={pendingApprovals}
+        onNavigate={setActiveTab}
+        onSelectThread={handleSelectThread}
+        onTriggerAgent={handleTriggerAgent}
+        onApproveNext={(id) => void handleDecideApproval(id, { approved: true })}
+        onToggleInspector={() => setInspectorOpen((prev) => !prev)}
+        onToggleSplitView={handleToggleSplit}
+      />
     </div>
   );
 };

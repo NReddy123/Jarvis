@@ -1,11 +1,13 @@
 import React, { useEffect, useState } from "react";
 import { jarvisClient } from "../lib/client";
-import type { AgentSummary } from "../types/jarvis";
+import type { AgentSummary, MessageRecord, RunRecord } from "../types/jarvis";
+import { MarkdownBody } from "./MarkdownBody";
+import { ToolStepCard } from "./ToolStepCard";
 
 interface AgentStudioProps {
   agents: AgentSummary[];
   onSaved: (agentId: string) => Promise<void>;
-  onDryRun: (agentId: string) => Promise<void>;
+  onOpenThread: (threadId: string) => void;
 }
 
 const DEFAULT_TEMPLATE = `---
@@ -45,7 +47,7 @@ permissions:
 export const AgentStudio: React.FC<AgentStudioProps> = ({
   agents,
   onSaved,
-  onDryRun,
+  onOpenThread,
 }) => {
   const [selectedId, setSelectedId] = useState<string>("__new__");
   const [agentId, setAgentId] = useState<string>("release-watcher");
@@ -54,6 +56,9 @@ export const AgentStudio: React.FC<AgentStudioProps> = ({
   const [generating, setGenerating] = useState(false);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [splitPreviewOpen, setSplitPreviewOpen] = useState(true);
+  const [previewRun, setPreviewRun] = useState<RunRecord | null>(null);
+  const [previewMessages, setPreviewMessages] = useState<MessageRecord[]>([]);
   const [feedback, setFeedback] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
 
   useEffect(() => {
@@ -88,7 +93,7 @@ export const AgentStudio: React.FC<AgentStudioProps> = ({
       setRawContent(res.raw);
       setFeedback({
         kind: "ok",
-        text: `Generated AGENT.md for "${res.id}". Review below and click Save & Hot Reload.`,
+        text: `Generated AGENT.md for "${res.id}". Review on the left and click Save & Dry Run to test side-by-side.`,
       });
     } catch (err) {
       setFeedback({ kind: "err", text: err instanceof Error ? err.message : String(err) });
@@ -118,15 +123,22 @@ export const AgentStudio: React.FC<AgentStudioProps> = ({
     }
   };
 
-  const handleDryRun = async () => {
+  const handleSplitDryRun = async () => {
     const cleanId = agentId.trim().toLowerCase();
     if (!cleanId || testing) return;
     setTesting(true);
+    setSplitPreviewOpen(true);
     setFeedback(null);
     try {
-      await jarvisClient.saveAgent(cleanId, rawContent);
-      await onSaved(cleanId);
-      await onDryRun(cleanId);
+      const saved = await jarvisClient.saveAgent(cleanId, rawContent);
+      setSelectedId(saved.id);
+      setAgentId(saved.id);
+      await onSaved(saved.id);
+      const run = await jarvisClient.triggerAgent(saved.id, undefined, undefined, true);
+      setPreviewRun(run);
+      const msgs = await jarvisClient.listMessages(run.thread_id);
+      setPreviewMessages(msgs.slice(-8));
+      await onSaved(saved.id);
     } catch (err) {
       setFeedback({ kind: "err", text: err instanceof Error ? err.message : String(err) });
     } finally {
@@ -142,6 +154,8 @@ export const AgentStudio: React.FC<AgentStudioProps> = ({
       setSelectedId("__new__");
       setAgentId("new-agent");
       setRawContent(DEFAULT_TEMPLATE);
+      setPreviewRun(null);
+      setPreviewMessages([]);
       await onSaved("");
       setFeedback({ kind: "ok", text: `Deleted agent "${selectedId}".` });
     } catch (err) {
@@ -151,13 +165,20 @@ export const AgentStudio: React.FC<AgentStudioProps> = ({
 
   return (
     <div className="workspace-view">
-      <div className="view-header">
+      <div className="view-header view-header-row">
         <div>
-          <h2>AGENT.md Studio & Hot Reload</h2>
+          <h2>AGENT.md Studio & Live Dry-Run Split</h2>
           <p className="muted">
-            Generate new agents from plain English with Gemini, edit YAML permissions, and hot-reload directly to disk.
+            Generate agents from plain English, edit YAML permissions, hot-reload to disk, and test side-by-side.
           </p>
         </div>
+        <button
+          type="button"
+          className="btn-ghost"
+          onClick={() => setSplitPreviewOpen((prev) => !prev)}
+        >
+          {splitPreviewOpen ? "Hide Dry-Run Pane" : "Show Dry-Run Pane"}
+        </button>
       </div>
 
       <form className="studio-generator" onSubmit={handleGenerate}>
@@ -213,21 +234,16 @@ export const AgentStudio: React.FC<AgentStudioProps> = ({
         </div>
 
         <div className="studio-actions">
-          <button
-            type="button"
-            className="btn-primary"
-            disabled={saving}
-            onClick={handleSave}
-          >
+          <button type="button" className="btn-secondary" disabled={saving} onClick={handleSave}>
             {saving ? "Saving..." : "Save & Hot Reload"}
           </button>
           <button
             type="button"
-            className="btn-secondary"
+            className="btn-primary"
             disabled={testing}
-            onClick={handleDryRun}
+            onClick={handleSplitDryRun}
           >
-            {testing ? "Running..." : "Save & Dry Run"}
+            {testing ? "Running Dry Run..." : "Save & Dry Run"}
           </button>
           {selectedId !== "__new__" && (
             <button type="button" className="btn-danger-ghost" onClick={handleDelete}>
@@ -243,12 +259,80 @@ export const AgentStudio: React.FC<AgentStudioProps> = ({
         </div>
       )}
 
-      <textarea
-        className="studio-editor"
-        value={rawContent}
-        onChange={(e) => setRawContent(e.target.value)}
-        spellCheck={false}
-      />
+      <div className={`studio-split ${splitPreviewOpen ? "with-preview" : ""}`}>
+        <textarea
+          className="studio-editor"
+          value={rawContent}
+          onChange={(e) => setRawContent(e.target.value)}
+          spellCheck={false}
+        />
+
+        {splitPreviewOpen && (
+          <div className="studio-preview-pane">
+            <div className="studio-preview-head">
+              <div>
+                <div className="section-label" style={{ marginBottom: 2 }}>
+                  LIVE DRY-RUN OUTPUT
+                </div>
+                {previewRun ? (
+                  <div className="meta-line">
+                    <span className={`status-text status-text-${previewRun.status}`}>
+                      {previewRun.status}
+                    </span>
+                    <span>·</span>
+                    <span>{previewRun.steps_taken} steps</span>
+                    {typeof previewRun.duration_ms === "number" && (
+                      <>
+                        <span>·</span>
+                        <span>{(previewRun.duration_ms / 1000).toFixed(1)}s</span>
+                      </>
+                    )}
+                  </div>
+                ) : (
+                  <span className="muted">Simulated — mutating tools never fire externally</span>
+                )}
+              </div>
+              {previewRun && (
+                <button
+                  type="button"
+                  className="btn-ghost btn-xs"
+                  onClick={() => onOpenThread(previewRun.thread_id)}
+                >
+                  Open Full Thread ↗
+                </button>
+              )}
+            </div>
+
+            <div className="studio-preview-body">
+              {testing && (
+                <div className="empty-hint">Running agent in safe dry-run mode...</div>
+              )}
+              {!testing && previewMessages.length === 0 && (
+                <div className="empty-state-box">
+                  Click <strong>Save &amp; Dry Run</strong> to test this <code>AGENT.md</code> live right here without leaving the editor.
+                </div>
+              )}
+              {previewMessages.map((m) =>
+                m.role === "tool" ? (
+                  <ToolStepCard key={m.id} message={m} />
+                ) : (
+                  <div key={m.id} className={`msg msg-${m.role}`}>
+                    <div className="msg-meta">
+                      <strong>{m.role === "user" ? "Trigger" : agentId}</strong>
+                      <span>{new Date(m.created_at).toLocaleTimeString()}</span>
+                    </div>
+                    {m.role === "assistant" ? (
+                      <MarkdownBody content={m.content} />
+                    ) : (
+                      <div className="msg-user-text">{m.content}</div>
+                    )}
+                  </div>
+                )
+              )}
+            </div>
+          </div>
+        )}
+      </div>
     </div>
   );
 };

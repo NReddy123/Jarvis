@@ -1,72 +1,128 @@
-import React, { useState } from "react";
+import React from "react";
 import type { ApprovalDecisionPayload } from "../lib/client";
 import type { ApprovalRecord, StandingRule } from "../types/jarvis";
+import { ApprovalCard } from "./ApprovalCard";
 
 interface ApprovalQueueProps {
   approvals: ApprovalRecord[];
   rules: StandingRule[];
+  fullPage?: boolean;
   onDecide: (approvalId: string, payload: ApprovalDecisionPayload) => Promise<void>;
   onRevokeRule: (ruleId: string) => Promise<void>;
+  onOpenThread?: (threadId: string) => void;
 }
 
 export const ApprovalQueue: React.FC<ApprovalQueueProps> = ({
   approvals,
   rules,
+  fullPage = false,
   onDecide,
   onRevokeRule,
+  onOpenThread,
 }) => {
   const pending = approvals.filter((a) => a.status === "pending");
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [draftJson, setDraftJson] = useState<string>("");
-  const [jsonError, setJsonError] = useState<string | null>(null);
-  const [submittingId, setSubmittingId] = useState<string | null>(null);
+  const history = approvals.filter((a) => a.status !== "pending").slice(0, 12);
 
-  const startEdit = (item: ApprovalRecord) => {
-    setEditingId(item.id);
-    setDraftJson(JSON.stringify(item.tool_args, null, 2));
-    setJsonError(null);
-  };
+  if (fullPage) {
+    return (
+      <div className="workspace-view">
+        <div className="view-header">
+          <div>
+            <h2>Global Approval Triage</h2>
+            <p className="muted">
+              Review, edit JSON parameters, approve once, or grant 24-hour standing rules across all agents.
+            </p>
+          </div>
+        </div>
 
-  const handleDecision = async (
-    item: ApprovalRecord,
-    approved: boolean,
-    remember24h = false
-  ) => {
-    setJsonError(null);
-    let editedArgs: Record<string, unknown> | undefined;
+        <section className="memory-section">
+          <div className="section-label">PENDING ACTIONS ({pending.length})</div>
+          {pending.length === 0 ? (
+            <div className="empty-state-box">
+              All clear — no gated actions are waiting for your approval right now.
+            </div>
+          ) : (
+            <div className="stack">
+              {pending.map((item) => (
+                <ApprovalCard
+                  key={item.id}
+                  item={item}
+                  variant="inline"
+                  onDecide={onDecide}
+                  onJumpToThread={onOpenThread}
+                />
+              ))}
+            </div>
+          )}
+        </section>
 
-    if (approved && editingId === item.id) {
-      try {
-        const parsed = JSON.parse(draftJson) as unknown;
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-          setJsonError("Tool arguments must be a JSON object.");
-          return;
-        }
-        editedArgs = parsed as Record<string, unknown>;
-      } catch (err) {
-        setJsonError(err instanceof Error ? err.message : "Invalid JSON");
-        return;
-      }
-    }
+        <section className="memory-section">
+          <div className="section-label">ACTIVE STANDING RULES ({rules.length})</div>
+          {rules.length === 0 ? (
+            <div className="empty-hint">
+              No standing auto-approval rules active. Use &ldquo;Approve &amp; Allow 24h&rdquo; on any card to create one.
+            </div>
+          ) : (
+            <div className="stack">
+              {rules.map((r) => (
+                <div key={r.id} className="rule-row">
+                  <div>
+                    <div className="tool-tag">{r.tool_name}</div>
+                    <div className="muted">
+                      {r.agent_id} · expires {new Date(r.expires_at).toLocaleString()}
+                      {r.note ? ` · ${r.note}` : ""}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    onClick={() => onRevokeRule(r.id)}
+                  >
+                    Revoke
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
 
-    setSubmittingId(item.id);
-    try {
-      await onDecide(item.id, {
-        approved,
-        edited_args: editedArgs,
-        grant_rule:
-          approved && remember24h
-            ? { scope: "agent_tool", ttl_hours: 24 }
-            : { scope: "once" },
-      });
-      if (editingId === item.id) {
-        setEditingId(null);
-        setDraftJson("");
-      }
-    } finally {
-      setSubmittingId(null);
-    }
-  };
+        {history.length > 0 && (
+          <section className="memory-section">
+            <div className="section-label">RECENT DECISIONS ({history.length})</div>
+            <div className="eval-table">
+              {history.map((item) => (
+                <div key={item.id} className="eval-row">
+                  <div className="eval-row-main">
+                    <span className="tool-tag">{item.tool_name}</span>
+                    <span>{item.agent_id}</span>
+                    <span
+                      className={`status-text ${
+                        item.status === "approved" ? "status-text-completed" : "status-text-failed"
+                      }`}
+                    >
+                      {item.status}
+                    </span>
+                    <span className="muted">
+                      {item.decided_at ? new Date(item.decided_at).toLocaleTimeString() : ""}
+                    </span>
+                  </div>
+                  {onOpenThread && (
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      onClick={() => onOpenThread(item.thread_id)}
+                    >
+                      Open Thread
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
+      </div>
+    );
+  }
 
   return (
     <section className="panel-section">
@@ -75,71 +131,15 @@ export const ApprovalQueue: React.FC<ApprovalQueueProps> = ({
         <div className="empty-hint">No gated actions awaiting approval.</div>
       ) : (
         <div className="stack">
-          {pending.map((item) => {
-            const isEditing = editingId === item.id;
-            const busy = submittingId === item.id;
-            return (
-              <div key={item.id} className="approval-card">
-                <div className="approval-header">
-                  <span className="tool-tag">{item.tool_name}</span>
-                  <div className="inline-actions">
-                    <span className="muted">{item.agent_id}</span>
-                    <button
-                      type="button"
-                      className="btn-ghost"
-                      onClick={() => (isEditing ? setEditingId(null) : startEdit(item))}
-                    >
-                      {isEditing ? "Cancel Edit" : "Edit JSON"}
-                    </button>
-                  </div>
-                </div>
-                <p className="approval-reason">{item.reason}</p>
-
-                {isEditing ? (
-                  <>
-                    <textarea
-                      className="approval-json-editor"
-                      value={draftJson}
-                      onChange={(e) => setDraftJson(e.target.value)}
-                      spellCheck={false}
-                    />
-                    {jsonError && <div className="error-inline">{jsonError}</div>}
-                  </>
-                ) : (
-                  <pre className="json-preview">
-                    {JSON.stringify(item.tool_args, null, 2)}
-                  </pre>
-                )}
-
-                <div className="btn-row">
-                  <button
-                    type="button"
-                    className="btn-approve"
-                    disabled={busy}
-                    onClick={() => handleDecision(item, true, false)}
-                  >
-                    {busy ? "Running..." : isEditing ? "Save & Approve" : "Approve"}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-reject"
-                    disabled={busy}
-                    onClick={() => handleDecision(item, false, false)}
-                  >
-                    Reject
-                  </button>
-                </div>
-                <button
-                  type="button"
-                  className="btn-rule-grant"
-                  disabled={busy}
-                  onClick={() => handleDecision(item, true, true)}
-                >
-                  Approve & auto-allow for 24h
-                </button>
-              </div>
-            );
-          })}
+          {pending.map((item) => (
+            <ApprovalCard
+              key={item.id}
+              item={item}
+              variant="compact"
+              onDecide={onDecide}
+              onJumpToThread={onOpenThread}
+            />
+          ))}
         </div>
       )}
 
@@ -157,7 +157,7 @@ export const ApprovalQueue: React.FC<ApprovalQueueProps> = ({
                 </div>
                 <button
                   type="button"
-                  className="btn-ghost"
+                  className="btn-ghost btn-xs"
                   onClick={() => onRevokeRule(r.id)}
                 >
                   Revoke
