@@ -281,8 +281,21 @@ type PolicyDecision =
 
 const PORT = Number(process.env.PORT || 3000);
 const GEMINI_MODEL = process.env.JARVIS_GEMINI_MODEL || "gemini-4-hydrogen";
+const COPILOT_MODEL = process.env.JARVIS_COPILOT_MODEL || "gpt-4.1";
 const EMBEDDING_MODEL = "gemini-embedding-2";
-const PROVIDER_LABEL = `gemini (${GEMINI_MODEL})`;
+const RAW_DEFAULT_PROVIDER = (process.env.JARVIS_DEFAULT_PROVIDER || "").trim().toLowerCase();
+const DEFAULT_PROVIDER: "copilot" | "gemini" =
+  RAW_DEFAULT_PROVIDER === "copilot"
+    ? "copilot"
+    : RAW_DEFAULT_PROVIDER === "gemini"
+      ? "gemini"
+      : process.env.GEMINI_API_KEY?.trim()
+        ? "gemini"
+        : "copilot";
+const PROVIDER_LABEL =
+  DEFAULT_PROVIDER === "copilot"
+    ? `copilot (${COPILOT_MODEL}${process.env.JARVIS_COPILOT_MOCK === "1" ? ", mock" : ""})`
+    : `gemini (${GEMINI_MODEL})`;
 const AGENTS_DIR = path.resolve(process.cwd(), "agents");
 const MAX_EVENT_HOPS = 3;
 const STARTED_AT = Date.now();
@@ -511,11 +524,371 @@ class PlaywrightMcpSession {
 
 const playwrightMcp = new PlaywrightMcpSession();
 
+// ---------------------------------------------------------------------------
+// GitHub Copilot SDK Sidecar Client (JSON-RPC 2.0 over stdio)
+// ---------------------------------------------------------------------------
+
+interface CopilotBridgeMessage {
+  role: string;
+  content: string;
+  images?: string[];
+  name?: string | null;
+  tool_call_id?: string | null;
+}
+
+interface CopilotBridgeToolSpec {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+}
+
+interface CopilotCompleteResult {
+  content: string | null;
+  tool_calls: Array<{
+    id: string;
+    name: string;
+    arguments: Record<string, unknown>;
+  }>;
+  model?: string;
+  mock?: boolean;
+}
+
+function toJsonSchema(node: unknown): Record<string, unknown> {
+  if (!node || typeof node !== "object") {
+    return { type: "object", properties: {} };
+  }
+  const src = node as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(src)) {
+    if (k === "type" && typeof v === "string") {
+      out.type = v.toLowerCase();
+    } else if (k === "properties" && v && typeof v === "object") {
+      const props: Record<string, unknown> = {};
+      for (const [pk, pv] of Object.entries(v as Record<string, unknown>)) {
+        props[pk] = toJsonSchema(pv);
+      }
+      out.properties = props;
+    } else if (k === "items" && v && typeof v === "object") {
+      out.items = toJsonSchema(v);
+    } else if (v !== undefined) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function resolveAgentProvider(agent?: AgentDefinition): {
+  provider: "copilot" | "gemini";
+  model: string;
+} {
+  const declared = agent?.meta.provider?.trim();
+  if (declared) {
+    const lower = declared.toLowerCase();
+    if (lower.startsWith("copilot")) {
+      const colonIdx = declared.indexOf(":");
+      const parenMatch = declared.match(/\(([^),]+)/);
+      const customModel =
+        colonIdx !== -1
+          ? declared.slice(colonIdx + 1).trim()
+          : parenMatch
+            ? parenMatch[1].trim()
+            : "";
+      return { provider: "copilot", model: customModel || COPILOT_MODEL };
+    }
+    if (lower.startsWith("gemini")) {
+      const colonIdx = declared.indexOf(":");
+      const parenMatch = declared.match(/\(([^),]+)/);
+      const customModel =
+        colonIdx !== -1
+          ? declared.slice(colonIdx + 1).trim()
+          : parenMatch
+            ? parenMatch[1].trim()
+            : "";
+      return { provider: "gemini", model: customModel || GEMINI_MODEL };
+    }
+  }
+  return DEFAULT_PROVIDER === "copilot"
+    ? { provider: "copilot", model: COPILOT_MODEL }
+    : { provider: "gemini", model: GEMINI_MODEL };
+}
+
+class CopilotSidecarClient {
+  private child: ChildProcessWithoutNullStreams | null = null;
+  private pending = new Map<
+    string,
+    {
+      resolve: (val: unknown) => void;
+      reject: (err: Error) => void;
+      onDelta?: (delta: string) => void;
+    }
+  >();
+
+  private resolveLaunchSpec(): { command: string; args: string[] } {
+    const customCmd = process.env.JARVIS_COPILOT_SIDECAR_CMD?.trim();
+    if (customCmd) {
+      const customArgs = (process.env.JARVIS_COPILOT_SIDECAR_ARGS || "")
+        .split(/\s+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      return { command: customCmd, args: customArgs };
+    }
+
+    const distEntry = path.resolve(process.cwd(), "sidecars/copilot-bridge/dist/index.js");
+    if (fs.existsSync(distEntry)) {
+      return { command: process.execPath, args: [distEntry] };
+    }
+
+    const srcEntry = path.resolve(process.cwd(), "sidecars/copilot-bridge/src/index.ts");
+    if (!fs.existsSync(srcEntry)) {
+      throw new Error(
+        `Copilot sidecar entrypoint not found at ${srcEntry}. Build or restore sidecars/copilot-bridge.`
+      );
+    }
+
+    const localTsxCli = path.resolve(process.cwd(), "node_modules/tsx/dist/cli.mjs");
+    if (fs.existsSync(localTsxCli)) {
+      return { command: process.execPath, args: [localTsxCli, srcEntry] };
+    }
+
+    return {
+      command: process.platform === "win32" ? "npx.cmd" : "npx",
+      args: ["tsx", srcEntry],
+    };
+  }
+
+  private ensureStarted(): ChildProcessWithoutNullStreams {
+    if (this.child && !this.child.killed && this.child.exitCode === null) {
+      return this.child;
+    }
+
+    const spec = this.resolveLaunchSpec();
+    const child = spawn(spec.command, spec.args, {
+      stdio: ["pipe", "pipe", "pipe"],
+      env: { ...process.env },
+      cwd: process.cwd(),
+    });
+    this.child = child;
+
+    const rl = readline.createInterface({ input: child.stdout });
+    rl.on("line", (line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      try {
+        const msg = JSON.parse(trimmed) as {
+          id?: string | number | null;
+          method?: string;
+          params?: Record<string, unknown>;
+          result?: unknown;
+          error?: { code?: number; message?: string };
+        };
+
+        if (msg.method === "copilot.delta" && msg.params) {
+          const reqId = String(msg.params.request_id ?? "");
+          const delta = typeof msg.params.delta === "string" ? msg.params.delta : "";
+          const entry = this.pending.get(reqId);
+          if (entry?.onDelta && delta) {
+            entry.onDelta(delta);
+          }
+          return;
+        }
+
+        if (msg.id !== undefined && msg.id !== null) {
+          const reqId = String(msg.id);
+          const entry = this.pending.get(reqId);
+          if (!entry) return;
+          this.pending.delete(reqId);
+          if (msg.error) {
+            if (msg.error.code === -32800) {
+              entry.reject(new RunCanceledError(msg.error.message || "Canceled by user."));
+            } else {
+              entry.reject(new Error(msg.error.message || "Copilot sidecar RPC error."));
+            }
+          } else {
+            entry.resolve(msg.result);
+          }
+        }
+      } catch {
+        // ignore non-JSON diagnostic lines on stdout
+      }
+    });
+
+    child.stderr.on("data", (chunk) => {
+      const text = chunk.toString().trim();
+      if (text) {
+        console.warn(`[copilot-bridge] ${text}`);
+      }
+    });
+
+    child.on("exit", (code, signal) => {
+      if (this.child === child) {
+        this.child = null;
+      }
+      const err = new Error(
+        `Copilot sidecar exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "null"}).`
+      );
+      for (const [, entry] of this.pending) {
+        entry.reject(err);
+      }
+      this.pending.clear();
+    });
+
+    child.on("error", (err) => {
+      if (this.child === child) {
+        this.child = null;
+      }
+      for (const [, entry] of this.pending) {
+        entry.reject(err instanceof Error ? err : new Error(String(err)));
+      }
+      this.pending.clear();
+    });
+
+    return child;
+  }
+
+  private sendRaw(payload: Record<string, unknown>): void {
+    const child = this.ensureStarted();
+    child.stdin.write(JSON.stringify(payload) + "\n");
+  }
+
+  async health(): Promise<Record<string, unknown>> {
+    const id = `health-${crypto.randomUUID()}`;
+    return new Promise<Record<string, unknown>>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error("Copilot sidecar health check timed out after 10s."));
+      }, 10_000);
+
+      this.pending.set(id, {
+        resolve: (val) => {
+          clearTimeout(timer);
+          resolve((val ?? {}) as Record<string, unknown>);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      });
+
+      try {
+        this.sendRaw({ jsonrpc: "2.0", id, method: "copilot.health", params: {} });
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  async complete(
+    params: {
+      model: string;
+      system_instruction?: string;
+      messages: CopilotBridgeMessage[];
+      tools: CopilotBridgeToolSpec[];
+      stream: boolean;
+    },
+    opts?: {
+      signal?: AbortSignal;
+      onDelta?: (delta: string) => void;
+    }
+  ): Promise<CopilotCompleteResult> {
+    if (opts?.signal?.aborted) {
+      throw opts.signal.reason instanceof Error
+        ? opts.signal.reason
+        : new RunCanceledError("Canceled by user.");
+    }
+
+    const id = crypto.randomUUID();
+    return new Promise<CopilotCompleteResult>((resolve, reject) => {
+      const onAbort = () => {
+        const entry = this.pending.get(id);
+        if (entry) {
+          this.pending.delete(id);
+        }
+        try {
+          if (this.child && !this.child.killed) {
+            this.child.stdin.write(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: `cancel-${id}`,
+                method: "copilot.cancel",
+                params: { request_id: id },
+              }) + "\n"
+            );
+          }
+        } catch {
+          // ignore write failures during cancellation
+        }
+        const reason =
+          opts?.signal?.reason instanceof Error
+            ? opts.signal.reason
+            : new RunCanceledError("Execution canceled by user.");
+        reject(reason);
+      };
+
+      if (opts?.signal) {
+        opts.signal.addEventListener("abort", onAbort, { once: true });
+      }
+
+      const cleanup = () => {
+        if (opts?.signal) {
+          opts.signal.removeEventListener("abort", onAbort);
+        }
+      };
+
+      this.pending.set(id, {
+        onDelta: opts?.onDelta,
+        resolve: (val) => {
+          cleanup();
+          const res = (val ?? {}) as Partial<CopilotCompleteResult>;
+          resolve({
+            content: typeof res.content === "string" ? res.content : null,
+            tool_calls: Array.isArray(res.tool_calls) ? res.tool_calls : [],
+            model: res.model,
+            mock: res.mock,
+          });
+        },
+        reject: (err) => {
+          cleanup();
+          reject(err);
+        },
+      });
+
+      try {
+        this.sendRaw({
+          jsonrpc: "2.0",
+          id,
+          method: "copilot.complete",
+          params,
+        });
+      } catch (err) {
+        cleanup();
+        this.pending.delete(id);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  dispose(): void {
+    if (this.child && !this.child.killed) {
+      try {
+        this.child.kill();
+      } catch {
+        // ignore
+      }
+    }
+    this.child = null;
+    this.pending.clear();
+  }
+}
+
+const copilotSidecar = new CopilotSidecarClient();
+
 function createGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey || !apiKey.trim()) {
     throw new Error(
-      "GEMINI_API_KEY is not configured in the server environment. Configure it in Settings > Secrets."
+      "GEMINI_API_KEY is not configured in the server environment. Configure it in Settings > Secrets, or set JARVIS_DEFAULT_PROVIDER=copilot to use the GitHub Copilot SDK."
     );
   }
   return new GoogleGenAI({
@@ -2291,6 +2664,30 @@ function buildConversationContents(threadId: string): Content[] {
   return contents;
 }
 
+function buildCopilotMessages(threadId: string): CopilotBridgeMessage[] {
+  const history = messagesByThread.get(threadId) ?? [];
+  const out: CopilotBridgeMessage[] = [];
+  for (const m of history.slice(-30)) {
+    const images =
+      m.attachments && m.attachments.length > 0
+        ? m.attachments.map((a) => a.data_url).filter(Boolean)
+        : undefined;
+    if (m.role === "user") {
+      out.push({ role: "user", content: m.content, images });
+    } else if (m.role === "assistant") {
+      out.push({ role: "assistant", content: m.content });
+    } else if (m.role === "tool") {
+      out.push({
+        role: "tool",
+        name: m.tool_name ?? "tool",
+        content: m.content,
+        images,
+      });
+    }
+  }
+  return out;
+}
+
 interface ExecuteRunOptions {
   parentRunId?: string | null;
   parentThreadId?: string | null;
@@ -2410,6 +2807,8 @@ async function executeRun(
     emitA2ATaskUpdate(opts.a2aTask, correlation);
   }
 
+  const resolvedProvider = resolveAgentProvider(agent);
+
   publishEvent(
     `agent.${agent.meta.id}.run`,
     "agent_run_started",
@@ -2419,7 +2818,8 @@ async function executeRun(
     correlation,
     {
       trigger_source: triggerSource,
-      model: GEMINI_MODEL,
+      provider: resolvedProvider.provider,
+      model: resolvedProvider.model,
       dry_run: dryRun,
       parent_run_id: opts?.parentRunId ?? null,
       a2a_task_id: opts?.a2aTask?.id ?? null,
@@ -2433,10 +2833,21 @@ async function executeRun(
         : new RunCanceledError();
     }
 
-    const ai = createGeminiClient();
+    const ai = resolvedProvider.provider === "gemini" ? createGeminiClient() : null;
     const systemInstruction = buildSystemInstruction(agent, dryRun);
     const declarations = toolSpecsForAgent(agent);
-    const contents: Content[] = buildConversationContents(threadId);
+    const contents: Content[] =
+      resolvedProvider.provider === "gemini" ? buildConversationContents(threadId) : [];
+    const copilotMessages: CopilotBridgeMessage[] =
+      resolvedProvider.provider === "copilot" ? buildCopilotMessages(threadId) : [];
+    const copilotTools: CopilotBridgeToolSpec[] =
+      resolvedProvider.provider === "copilot"
+        ? declarations.map((d) => ({
+            name: d.name ?? "unnamed_tool",
+            description: d.description ?? "",
+            parameters: toJsonSchema(d.parameters),
+          }))
+        : [];
     const maxSteps = Math.max(1, agent.meta.max_steps || 8);
 
     const emitStreamFrame = (fullText: string, delta: string, done: boolean, clear = false) => {
@@ -2461,52 +2872,90 @@ async function executeRun(
       }
       run.steps_taken = step;
 
-      const stream = await raceWithAbort(
-        ai.models.generateContentStream({
-          model: GEMINI_MODEL,
-          contents,
-          config: {
-            systemInstruction,
-            tools: declarations.length > 0 ? [{ functionDeclarations: declarations }] : undefined,
-          },
-        }),
-        controller.signal
-      );
-
       let streamedText = "";
       let lastBroadcastMs = 0;
       const rawParts: Part[] = [];
       const functionCalls: FunctionCall[] = [];
-      const iterator = stream[Symbol.asyncIterator]();
 
-      while (true) {
-        if (controller.signal.aborted) {
-          throw controller.signal.reason instanceof Error
-            ? controller.signal.reason
-            : new RunCanceledError();
-        }
-        const nextItem = await raceWithAbort(iterator.next(), controller.signal);
-        if (nextItem.done) break;
-        const chunk = nextItem.value;
+      if (resolvedProvider.provider === "copilot") {
+        const copilotRes = await copilotSidecar.complete(
+          {
+            model: resolvedProvider.model,
+            system_instruction: systemInstruction,
+            messages: copilotMessages,
+            tools: copilotTools,
+            stream: true,
+          },
+          {
+            signal: controller.signal,
+            onDelta: (deltaText) => {
+              if (!deltaText) return;
+              streamedText += deltaText;
+              const now = Date.now();
+              if (now - lastBroadcastMs >= 45) {
+                lastBroadcastMs = now;
+                emitStreamFrame(dryRun ? `[DRY RUN] ${streamedText}` : streamedText, deltaText, false);
+              }
+            },
+          }
+        );
 
-        const chunkParts = chunk.candidates?.[0]?.content?.parts;
-        if (Array.isArray(chunkParts) && chunkParts.length > 0) {
-          for (const p of chunkParts) {
-            rawParts.push(p);
+        if (copilotRes.tool_calls.length > 0) {
+          for (const tc of copilotRes.tool_calls) {
+            functionCalls.push({
+              id: tc.id,
+              name: tc.name,
+              args: tc.arguments,
+            });
           }
         }
-        if (Array.isArray(chunk.functionCalls) && chunk.functionCalls.length > 0) {
-          for (const fc of chunk.functionCalls) {
-            functionCalls.push(fc);
-          }
+        if (copilotRes.content && !streamedText) {
+          streamedText = copilotRes.content;
         }
-        const deltaText = typeof chunk.text === "string" ? chunk.text : "";
-        if (deltaText) {
-          streamedText += deltaText;
-          const now = Date.now();
-          if (now - lastBroadcastMs >= 45) {
-            lastBroadcastMs = now;
-            emitStreamFrame(dryRun ? `[DRY RUN] ${streamedText}` : streamedText, deltaText, false);
+      } else {
+        const stream = await raceWithAbort(
+          ai!.models.generateContentStream({
+            model: resolvedProvider.model,
+            contents,
+            config: {
+              systemInstruction,
+              tools: declarations.length > 0 ? [{ functionDeclarations: declarations }] : undefined,
+            },
+          }),
+          controller.signal
+        );
+
+        const iterator = stream[Symbol.asyncIterator]();
+
+        while (true) {
+          if (controller.signal.aborted) {
+            throw controller.signal.reason instanceof Error
+              ? controller.signal.reason
+              : new RunCanceledError();
+          }
+          const nextItem = await raceWithAbort(iterator.next(), controller.signal);
+          if (nextItem.done) break;
+          const chunk = nextItem.value;
+
+          const chunkParts = chunk.candidates?.[0]?.content?.parts;
+          if (Array.isArray(chunkParts) && chunkParts.length > 0) {
+            for (const p of chunkParts) {
+              rawParts.push(p);
+            }
+          }
+          if (Array.isArray(chunk.functionCalls) && chunk.functionCalls.length > 0) {
+            for (const fc of chunk.functionCalls) {
+              functionCalls.push(fc);
+            }
+          }
+          const deltaText = typeof chunk.text === "string" ? chunk.text : "";
+          if (deltaText) {
+            streamedText += deltaText;
+            const now = Date.now();
+            if (now - lastBroadcastMs >= 45) {
+              lastBroadcastMs = now;
+              emitStreamFrame(dryRun ? `[DRY RUN] ${streamedText}` : streamedText, deltaText, false);
+            }
           }
         }
       }
@@ -2520,11 +2969,20 @@ async function executeRun(
       const modelContent: Content | undefined =
         rawParts.length > 0 ? { role: "model", parts: rawParts } : undefined;
 
-      if (functionCalls.length > 0 && modelContent) {
+      if (functionCalls.length > 0 && (resolvedProvider.provider === "copilot" || modelContent)) {
         if (streamedText) {
           emitStreamFrame("", "", true, true);
         }
-        contents.push(modelContent);
+        if (resolvedProvider.provider === "gemini" && modelContent) {
+          contents.push(modelContent);
+        } else if (resolvedProvider.provider === "copilot") {
+          copilotMessages.push({
+            role: "assistant",
+            content: `Invoking tools: ${functionCalls
+              .map((fc) => `${fc.name ?? "tool"}(${JSON.stringify(fc.args ?? {})})`)
+              .join(", ")}`,
+          });
+        }
 
         // Handle interactive user clarification tool (`ask_user_question` -> A2A input-required)
         const questionCall = functionCalls.find((fc) => fc.name === "ask_user_question");
@@ -2819,12 +3277,28 @@ async function executeRun(
               },
               ...attachmentsToGeminiParts(toolAttachments),
             ];
-            return parts;
+            const copilotToolMsg: CopilotBridgeMessage = {
+              role: "tool",
+              name: toolName,
+              tool_call_id: fc.id ?? null,
+              content: JSON.stringify(toolResultPayload, null, 2),
+              images:
+                toolAttachments && toolAttachments.length > 0
+                  ? toolAttachments.map((a) => a.data_url).filter(Boolean)
+                  : undefined,
+            };
+            return { parts, copilotToolMsg };
           })
         );
 
-        const responseParts = parallelResults.flat();
-        contents.push({ role: "user", parts: responseParts });
+        if (resolvedProvider.provider === "gemini") {
+          const responseParts = parallelResults.flatMap((r) => r.parts);
+          contents.push({ role: "user", parts: responseParts });
+        } else {
+          for (const r of parallelResults) {
+            copilotMessages.push(r.copilotToolMsg);
+          }
+        }
         continue;
       }
 
@@ -3004,10 +3478,31 @@ async function startServer() {
       status: "ok",
       version: "0.2.0",
       default_provider: PROVIDER_LABEL,
+      provider_kind: DEFAULT_PROVIDER,
       loaded_agents: agents.size,
       pending_approvals: pendingApprovals,
       uptime_secs: Math.floor((Date.now() - STARTED_AT) / 1000),
     });
+  });
+
+  // Provider & Copilot SDK Sidecar diagnostics
+  app.get("/api/providers/health", async (_req, res) => {
+    const result: Record<string, unknown> = {
+      default_provider: DEFAULT_PROVIDER,
+      provider_label: PROVIDER_LABEL,
+      gemini_configured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+      copilot_model: COPILOT_MODEL,
+      copilot_mock: process.env.JARVIS_COPILOT_MOCK === "1",
+    };
+    try {
+      result.copilot_sidecar = await copilotSidecar.health();
+    } catch (err) {
+      result.copilot_sidecar = {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+    res.json(result);
   });
 
   // List loaded agents
@@ -3038,7 +3533,7 @@ async function startServer() {
     res.json({ id: agent.meta.id, raw: agent.raw, meta: agent.meta, runbook: agent.runbook });
   });
 
-  // Generate an AGENT.md from natural language via Gemini
+  // Generate an AGENT.md from natural language via active provider (Copilot SDK or Gemini)
   app.post("/api/agents/generate", async (req, res) => {
     const description = String((req.body as { description?: string })?.description ?? "").trim();
     if (!description) {
@@ -3047,7 +3542,6 @@ async function startServer() {
     }
 
     try {
-      const ai = createGeminiClient();
       const allowedTools = ALL_TOOL_DECLARATIONS.map((t) => t.name).join(", ");
       const prompt = [
         "Generate a valid Jarvis AGENT.md file for the user's requested automation.",
@@ -3062,12 +3556,24 @@ async function startServer() {
         `User request: ${description}`,
       ].join("\n");
 
-      const response = await ai.models.generateContent({
-        model: GEMINI_MODEL,
-        contents: prompt,
-      });
+      let raw = "";
+      if (DEFAULT_PROVIDER === "copilot") {
+        const copilotRes = await copilotSidecar.complete({
+          model: COPILOT_MODEL,
+          messages: [{ role: "user", content: prompt }],
+          tools: [],
+          stream: false,
+        });
+        raw = (copilotRes.content ?? "").trim();
+      } else {
+        const ai = createGeminiClient();
+        const response = await ai.models.generateContent({
+          model: GEMINI_MODEL,
+          contents: prompt,
+        });
+        raw = (response.text ?? "").trim();
+      }
 
-      let raw = (response.text ?? "").trim();
       // Strip accidental code fences if the model wrapped the file
       raw = raw.replace(/^```(?:markdown|yaml|md)?\r?\n/i, "").replace(/\r?\n```$/, "").trim();
 
@@ -4184,6 +4690,13 @@ async function startServer() {
       `[jarvis-server] listening on http://0.0.0.0:${PORT} (${agents.size} agents loaded, provider=${PROVIDER_LABEL})`
     );
   });
+
+  const cleanup = () => {
+    copilotSidecar.dispose();
+    playwrightMcp.dispose();
+  };
+  process.once("SIGINT", cleanup);
+  process.once("SIGTERM", cleanup);
 }
 
 void startServer();

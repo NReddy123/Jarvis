@@ -70,6 +70,7 @@ impl ModelProvider for CopilotSidecarProvider {
                 "model": model,
                 "messages": messages,
                 "tools": tools,
+                "stream": false,
             }
         });
 
@@ -80,15 +81,26 @@ impl ModelProvider for CopilotSidecarProvider {
         drop(stdin);
 
         let mut reader = BufReader::new(stdout).lines();
-        let response_line = reader
-            .next_line()
-            .await?
-            .ok_or_else(|| anyhow!("Copilot sidecar closed stdout without a JSON-RPC response"))?;
+        let mut parsed: Option<Value> = None;
+        while let Some(raw_line) = reader.next_line().await? {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let frame: Value = serde_json::from_str(trimmed)
+                .context("invalid JSON-RPC payload from Copilot sidecar")?;
+            // Skip JSON-RPC streaming notifications (e.g. method === "copilot.delta")
+            if frame.get("id").and_then(|v| v.as_str()) == Some(rpc_id.as_str()) {
+                parsed = Some(frame);
+                break;
+            }
+        }
 
         let _ = child.wait().await;
 
-        let parsed: Value = serde_json::from_str(&response_line)
-            .context("invalid JSON-RPC payload from Copilot sidecar")?;
+        let parsed = parsed.ok_or_else(|| {
+            anyhow!("Copilot sidecar closed stdout without a matching JSON-RPC response")
+        })?;
 
         if let Some(err) = parsed.get("error") {
             return Err(anyhow!("Copilot sidecar error: {err}"));
