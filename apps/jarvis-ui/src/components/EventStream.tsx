@@ -4,22 +4,44 @@ import type { BusEvent, RunRecord } from "../types/jarvis";
 interface EventStreamProps {
   events: BusEvent[];
   runs: RunRecord[];
+  onReplayRun?: (runId: string) => void;
 }
 
-export const EventStream: React.FC<EventStreamProps> = ({ events, runs }) => {
+export const EventStream: React.FC<EventStreamProps> = ({
+  events,
+  runs,
+  onReplayRun,
+}) => {
   return (
     <section className="panel-section grow">
       <div className="section-label">RECENT RUNS ({runs.length})</div>
       <div className="run-list">
         {runs.slice(0, 6).map((r) => (
           <div key={r.id} className="run-row">
-            <span className={`status-pill status-${r.status}`}>{r.status}</span>
-            <span className="run-agent">{r.agent_id}</span>
-            <span className="muted">
-              {r.trigger_source} · {r.steps_taken} steps
-            </span>
+            <div className="run-row-info">
+              <div className="run-row-top">
+                <span className="run-agent">{r.agent_id}</span>
+                <span className={`status-text status-text-${r.status}`}>{r.status}</span>
+              </div>
+              <div className="muted">
+                {r.trigger_source} · {r.steps_taken} steps
+                {typeof r.hop_count === "number" && r.hop_count > 0 ? ` · hop ${r.hop_count}` : ""}
+                {r.dry_run ? " · dry" : ""}
+              </div>
+            </div>
+            {onReplayRun && (
+              <button
+                type="button"
+                className="btn-ghost"
+                title="Replay this run in dry-run mode"
+                onClick={() => onReplayRun(r.id)}
+              >
+                Replay
+              </button>
+            )}
           </div>
         ))}
+        {runs.length === 0 && <div className="empty-hint">No runs yet.</div>}
       </div>
 
       <div className="section-label" style={{ marginTop: 14 }}>

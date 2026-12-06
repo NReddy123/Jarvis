@@ -8,17 +8,18 @@ interface SidebarProps {
   connected: boolean;
   providerName: string;
   onSelectThread: (threadId: string) => void;
-  onTriggerAgent: (agentId: string) => void;
+  onTriggerAgent: (agentId: string, dryRun?: boolean) => void;
+  onOpenStudio: () => void;
 }
 
 function formatTrigger(t: TriggerSpec): string {
   switch (t.type) {
     case "cron":
-      return `cron: ${t.expression}`;
+      return `cron ${t.expression}`;
     case "interval":
       return `every ${t.every_secs}s`;
     case "event":
-      return `on: ${t.topic}`;
+      return `on ${t.topic}`;
     case "manual":
       return "manual";
   }
@@ -32,11 +33,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
   providerName,
   onSelectThread,
   onTriggerAgent,
+  onOpenStudio,
 }) => {
   return (
     <aside className="sidebar">
       <div className="brand">
-        <div className="brand-title">JARVIS</div>
+        <div className="brand-row">
+          <div className="brand-title">JARVIS</div>
+          <button type="button" className="btn-ghost" onClick={onOpenStudio}>
+            + New Agent
+          </button>
+        </div>
         <div className="brand-meta">
           <span className={`dot ${connected ? "online" : "offline"}`} />
           <span>{connected ? `jarvisd · ${providerName}` : "daemon offline"}</span>
@@ -56,31 +63,41 @@ export const Sidebar: React.FC<SidebarProps> = ({
             >
               <div className="agent-card-header">
                 <span className="agent-name">{agent.name}</span>
-                <button
-                  className="btn-ghost"
-                  title="Run agent now"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onTriggerAgent(agent.id);
-                  }}
-                >
-                  Run
-                </button>
+                <div className="inline-actions">
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    title="Test in dry-run mode (mutating tools simulated)"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onTriggerAgent(agent.id, true);
+                    }}
+                  >
+                    Dry
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-secondary-sm"
+                    title="Run agent now"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onTriggerAgent(agent.id, false);
+                    }}
+                  >
+                    Run
+                  </button>
+                </div>
               </div>
               <p className="agent-desc">{agent.description}</p>
-              <div className="pill-row">
-                {agent.triggers.map((tr, idx) => (
-                  <span key={idx} className="pill">
-                    {formatTrigger(tr)}
-                  </span>
-                ))}
+              <div className="meta-line">
+                {agent.triggers.map(formatTrigger).join(" · ")}
               </div>
             </div>
           );
         })}
         {agents.length === 0 && (
           <div className="empty-hint">
-            No AGENT.md files loaded. Add agents under <code>./agents/</code>.
+            No AGENT.md files loaded. Use <strong>+ New Agent</strong> to create one.
           </div>
         )}
       </div>

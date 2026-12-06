@@ -25,6 +25,13 @@ export interface AgentSummary {
   mcp_servers: string[];
 }
 
+export interface AgentRawResponse {
+  id: string;
+  raw: string;
+  meta: AgentSummary & { max_steps?: number };
+  runbook?: string;
+}
+
 export interface ThreadRecord {
   id: string;
   agent_id: string;
@@ -51,11 +58,22 @@ export interface ApprovalRecord {
   agent_id: string;
   tool_name: string;
   tool_args: unknown;
+  original_args?: unknown;
   reason: string;
   status: "pending" | "approved" | "rejected" | "expired";
   decision_note?: string | null;
   created_at: string;
   decided_at?: string | null;
+}
+
+export interface StandingRule {
+  id: string;
+  agent_id: string;
+  tool_name: string;
+  scope: "agent_tool";
+  created_at: string;
+  expires_at: string;
+  note?: string | null;
 }
 
 export interface BusEvent {
@@ -79,10 +97,76 @@ export interface RunRecord {
   agent_id: string;
   thread_id: string;
   correlation_id: string;
+  parent_run_id?: string | null;
+  hop_count?: number;
   trigger_source: string;
+  dry_run?: boolean;
+  prompt?: string | null;
   status: "running" | "waiting_approval" | "waiting_auth" | "completed" | "failed";
   steps_taken: number;
+  duration_ms?: number | null;
   error?: string | null;
   started_at: string;
   finished_at?: string | null;
+}
+
+export interface CorrelationTrace {
+  correlation_id: string;
+  started_at: string;
+  max_hop: number;
+  run_count: number;
+  runs: RunRecord[];
+  events: BusEvent[];
+}
+
+export interface MemoryRecord {
+  id: string;
+  scope: string;
+  key: string;
+  value: string;
+  embedding_model: string | null;
+  embedding_dims?: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MemorySearchMatch {
+  entry: MemoryRecord;
+  score: number;
+  mode: "vector" | "lexical";
+}
+
+export interface McpIntegration {
+  id: string;
+  name: string;
+  category: string;
+  description: string;
+  command: string;
+  args: string[];
+  enabled: boolean;
+  status: "connected" | "ready" | "needs_config" | "disabled";
+  last_checked_at: string | null;
+  health_detail: string;
+  env_vars: string[];
+}
+
+export interface EvaluatorMetrics {
+  total_runs: number;
+  completed: number;
+  failed: number;
+  waiting_approval: number;
+  dry_runs: number;
+  avg_duration_ms: number;
+  approval_rate_pct: number | null;
+  decided_approvals: number;
+  semantic_memories: number;
+  active_standing_rules: number;
+  per_agent: Array<{
+    agent_id: string;
+    name: string;
+    total_runs: number;
+    completed: number;
+    failed: number;
+    avg_steps: number;
+  }>;
 }

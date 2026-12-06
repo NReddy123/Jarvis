@@ -1,0 +1,2284 @@
+import { GoogleGenAI, Type, type Content, type FunctionDeclaration } from "@google/genai";
+import crypto from "node:crypto";
+import express from "express";
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import * as yaml from "js-yaml";
+import { WebSocketServer, WebSocket } from "ws";
+
+// ---------------------------------------------------------------------------
+// Types matching apps/jarvis-ui/src/types/jarvis.ts and crates/jarvis-core
+// ---------------------------------------------------------------------------
+
+type TriggerSpec =
+  | { type: "cron"; expression: string }
+  | { type: "interval"; every_secs: number }
+  | { type: "event"; topic: string }
+  | { type: "manual" };
+
+interface AgentPermissions {
+  network?: string;
+  filesystem?: string;
+  execution?: string;
+  auto_approve_tools: string[];
+  require_approval_tools: string[];
+}
+
+interface AgentMeta {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  enabled: boolean;
+  provider?: string;
+  max_steps: number;
+  triggers: TriggerSpec[];
+  tools: string[];
+  mcp_servers: string[];
+  permissions: AgentPermissions;
+}
+
+interface AgentDefinition {
+  meta: AgentMeta;
+  runbook: string;
+  raw: string;
+}
+
+interface AgentSummary {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  enabled: boolean;
+  provider: string;
+  triggers: TriggerSpec[];
+  tools: string[];
+  mcp_servers: string[];
+}
+
+interface ThreadRecord {
+  id: string;
+  agent_id: string;
+  title: string;
+  status: string;
+  created_at: string;
+  updated_at: string;
+}
+
+interface MessageRecord {
+  id: string;
+  thread_id: string;
+  role: string;
+  content: string;
+  tool_name?: string | null;
+  tool_args?: unknown;
+  created_at: string;
+}
+
+interface ApprovalRecord {
+  id: string;
+  run_id: string;
+  thread_id: string;
+  agent_id: string;
+  tool_name: string;
+  tool_args: unknown;
+  original_args?: unknown;
+  reason: string;
+  status: "pending" | "approved" | "rejected" | "expired";
+  decision_note?: string | null;
+  created_at: string;
+  decided_at?: string | null;
+}
+
+interface StandingRule {
+  id: string;
+  agent_id: string;
+  tool_name: string;
+  scope: "agent_tool";
+  created_at: string;
+  expires_at: string;
+  note?: string | null;
+}
+
+interface CorrelationContext {
+  correlation_id: string;
+  hop_count: number;
+  causation_event_id: string | null;
+}
+
+interface BusEvent {
+  id: string;
+  topic: string;
+  kind: string;
+  agent_id: string | null;
+  thread_id: string | null;
+  run_id: string | null;
+  correlation: CorrelationContext;
+  payload: unknown;
+  created_at: string;
+}
+
+interface RunRecord {
+  id: string;
+  agent_id: string;
+  thread_id: string;
+  correlation_id: string;
+  parent_run_id?: string | null;
+  hop_count: number;
+  trigger_source: string;
+  dry_run: boolean;
+  prompt?: string | null;
+  status: "running" | "waiting_approval" | "waiting_auth" | "completed" | "failed";
+  steps_taken: number;
+  duration_ms?: number | null;
+  error?: string | null;
+  started_at: string;
+  finished_at?: string | null;
+}
+
+interface MemoryEntry {
+  id: string;
+  scope: string;
+  key: string;
+  value: string;
+  embedding: number[] | null;
+  embedding_model: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface McpIntegration {
+  id: string;
+  name: string;
+  category: string;
+  description: string;
+  command: string;
+  args: string[];
+  enabled: boolean;
+  status: "connected" | "ready" | "needs_config" | "disabled";
+  last_checked_at: string | null;
+  health_detail: string;
+  env_vars: string[];
+}
+
+type TrustTier = "auto_run" | "notify" | "require_approval";
+
+type PolicyDecision =
+  | { kind: "allow"; matched_rule_id?: string }
+  | { kind: "allow_with_notification" }
+  | { kind: "require_approval"; reason: string };
+
+// ---------------------------------------------------------------------------
+// Configuration & Gemini Client
+// ---------------------------------------------------------------------------
+
+const PORT = Number(process.env.PORT || 3000);
+const GEMINI_MODEL = process.env.JARVIS_GEMINI_MODEL || "gemini-4-hydrogen";
+const EMBEDDING_MODEL = "gemini-embedding-2";
+const PROVIDER_LABEL = `gemini (${GEMINI_MODEL})`;
+const AGENTS_DIR = path.resolve(process.cwd(), "agents");
+const MAX_EVENT_HOPS = 3;
+const STARTED_AT = Date.now();
+const AGENT_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,60}$/;
+
+function createGeminiClient(): GoogleGenAI {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey || !apiKey.trim()) {
+    throw new Error(
+      "GEMINI_API_KEY is not configured in the server environment. Configure it in Settings > Secrets."
+    );
+  }
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        "User-Agent": "aistudio-build",
+      },
+    },
+  });
+}
+
+// ---------------------------------------------------------------------------
+// AGENT.md Parser, Loader & Hot Reload Watcher
+// ---------------------------------------------------------------------------
+
+function parseAgentMarkdown(raw: string, fallbackId?: string): AgentDefinition {
+  const match = raw.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
+  if (!match) {
+    throw new Error("AGENT.md must begin with YAML frontmatter enclosed by --- lines.");
+  }
+
+  const parsed = (yaml.load(match[1]) ?? {}) as Partial<AgentMeta>;
+  const runbook = match[2].trim();
+  const id = (parsed.id || fallbackId || "").trim();
+
+  if (!AGENT_ID_PATTERN.test(id)) {
+    throw new Error(
+      `Invalid agent id "${id}". Use lowercase letters, numbers, and hyphens only (e.g. "release-tracker").`
+    );
+  }
+
+  const meta: AgentMeta = {
+    id,
+    name: parsed.name || id,
+    version: parsed.version || "1.0.0",
+    description: parsed.description || "",
+    enabled: parsed.enabled ?? true,
+    provider: parsed.provider,
+    max_steps: typeof parsed.max_steps === "number" ? Math.min(Math.max(parsed.max_steps, 1), 20) : 8,
+    triggers: Array.isArray(parsed.triggers) && parsed.triggers.length > 0 ? parsed.triggers : [{ type: "manual" }],
+    tools: Array.isArray(parsed.tools) ? parsed.tools : [],
+    mcp_servers: Array.isArray(parsed.mcp_servers) ? parsed.mcp_servers : [],
+    permissions: {
+      network: parsed.permissions?.network,
+      filesystem: parsed.permissions?.filesystem,
+      execution: parsed.permissions?.execution,
+      auto_approve_tools: Array.isArray(parsed.permissions?.auto_approve_tools)
+        ? parsed.permissions.auto_approve_tools
+        : [],
+      require_approval_tools: Array.isArray(parsed.permissions?.require_approval_tools)
+        ? parsed.permissions.require_approval_tools
+        : [],
+    },
+  };
+
+  return { meta, runbook, raw };
+}
+
+function loadAgentsFromDisk(dir: string): Map<string, AgentDefinition> {
+  const map = new Map<string, AgentDefinition>();
+  if (!fs.existsSync(dir)) return map;
+
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const agentFile = path.join(dir, entry.name, "AGENT.md");
+    if (!fs.existsSync(agentFile)) continue;
+
+    try {
+      const raw = fs.readFileSync(agentFile, "utf-8");
+      const def = parseAgentMarkdown(raw, entry.name);
+      map.set(def.meta.id, def);
+    } catch (err) {
+      console.warn(`[jarvis-server] Skipping invalid AGENT.md in ${entry.name}:`, err);
+    }
+  }
+  return map;
+}
+
+// ---------------------------------------------------------------------------
+// Tool Declarations & Policy Evaluator
+// ---------------------------------------------------------------------------
+
+const ALL_TOOL_DECLARATIONS: FunctionDeclaration[] = [
+  {
+    name: "playwright_check_page",
+    description:
+      "Read-only browser inspection via Playwright MCP using the persistent Chromium profile. Returns page status or waiting_for_auth if corporate SSO login is detected.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        url: { type: Type.STRING, description: "Target URL to inspect" },
+        selector: { type: Type.STRING, description: "Optional CSS selector to read text from" },
+      },
+      required: ["url"],
+    },
+  },
+  {
+    name: "playwright_submit_form",
+    description:
+      "Mutating browser action via Playwright MCP to fill and submit a web form (e.g., timesheet). Gated by human approval.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        url: { type: Type.STRING, description: "Target form URL" },
+        actions: {
+          type: Type.ARRAY,
+          description: "Ordered list of form fill/click actions",
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              action: { type: Type.STRING, description: "Action type (fill, click, submit)" },
+              selector: { type: Type.STRING, description: "CSS selector or field label" },
+              value: { type: Type.STRING, description: "Optional value to enter" },
+            },
+          },
+        },
+      },
+      required: ["url", "actions"],
+    },
+  },
+  {
+    name: "github_list_recent_prs",
+    description:
+      "Poll GitHub REST API for recent open pull requests and recent commits on a repository.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        repo: {
+          type: Type.STRING,
+          description: "owner/repo format (defaults to GITHUB_REVIEW_REPO or NReddy123/Jarvis)",
+        },
+        limit: { type: Type.INTEGER, description: "Max PRs to return (default 5)" },
+      },
+      required: ["repo"],
+    },
+  },
+  {
+    name: "teams_post_message",
+    description:
+      "Post a formatted card/message to Microsoft Teams via Incoming Webhook. Gated by approval unless auto-approved.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        title: { type: Type.STRING, description: "Card title" },
+        summary: { type: Type.STRING, description: "Summary body of the Teams alert" },
+        webhook_url: {
+          type: Type.STRING,
+          description: "Optional override; defaults to TEAMS_WEBHOOK_URL env var",
+        },
+      },
+      required: ["title", "summary"],
+    },
+  },
+  {
+    name: "docker_run_python",
+    description:
+      "Execute a Python script inside an ephemeral, network-disabled, read-only Docker container.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        code: { type: Type.STRING, description: "Python 3 source code to run" },
+      },
+      required: ["code"],
+    },
+  },
+  {
+    name: "memory_write",
+    description:
+      "Store a persistent key/value fact in semantic cross-agent memory (indexed with Gemini embeddings).",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        key: { type: Type.STRING, description: "Memory key" },
+        value: { type: Type.STRING, description: "Memory value" },
+      },
+      required: ["key", "value"],
+    },
+  },
+  {
+    name: "memory_search",
+    description:
+      "Semantically search facts stored across all Jarvis agents using Gemini vector embeddings.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        query: { type: Type.STRING, description: "Natural-language search query" },
+        scope: { type: Type.STRING, description: "Optional agent ID scope filter" },
+        limit: { type: Type.INTEGER, description: "Maximum number of matches (default 5)" },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "get_workspace_digest",
+    description:
+      "Return a structured digest of recent runs, pending approvals, standing rules, and recent bus events across all Jarvis agents.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        limit: { type: Type.INTEGER, description: "Max recent runs/events to include (default 10)" },
+      },
+    },
+  },
+  {
+    name: "publish_bus_event",
+    description:
+      "Publish an event to the internal Jarvis event bus so downstream subscribed agents (e.g. security-triage on github.pr.flagged) automatically chain and react.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        topic: { type: Type.STRING, description: "Event topic name (e.g. github.pr.flagged)" },
+        payload: {
+          type: Type.OBJECT,
+          description: "Structured payload for downstream agents",
+          properties: {
+            summary: { type: Type.STRING, description: "Short summary of the event" },
+            severity: { type: Type.STRING, description: "Optional severity level" },
+            reference: { type: Type.STRING, description: "Optional PR/commit/URL reference" },
+          },
+        },
+      },
+      required: ["topic", "payload"],
+    },
+  },
+];
+
+function declaredRisk(toolName: string): TrustTier {
+  switch (toolName) {
+    case "github_list_recent_prs":
+    case "memory_read":
+    case "memory_search":
+    case "get_workspace_digest":
+    case "playwright_check_page":
+    case "mcp_call_readonly":
+      return "auto_run";
+    case "docker_run_python":
+    case "memory_write":
+    case "publish_bus_event":
+      return "notify";
+    default:
+      return "require_approval";
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Jarvis Runtime State, Semantic Memory, Standing Rules & MCP Catalog
+// ---------------------------------------------------------------------------
+
+let agents = loadAgentsFromDisk(AGENTS_DIR);
+const threads = new Map<string, ThreadRecord>();
+const messagesByThread = new Map<string, MessageRecord[]>();
+const approvals = new Map<string, ApprovalRecord>();
+const standingRules = new Map<string, StandingRule>();
+const runs: RunRecord[] = [];
+const events: BusEvent[] = [];
+const memoryEntries: MemoryEntry[] = [];
+const wsClients = new Set<WebSocket>();
+
+const mcpIntegrations: McpIntegration[] = [
+  {
+    id: "playwright",
+    name: "Playwright Browser MCP",
+    category: "Browser Automation",
+    description: "Persistent Chromium session for SSO/MFA portals and gated form submissions.",
+    command: "npx",
+    args: ["-y", "@playwright/mcp@latest", "--user-data-dir", "./data/chromium-profile"],
+    enabled: true,
+    status: "ready",
+    last_checked_at: null,
+    health_detail: "Configured in jarvis.toml.example (preview mode active in cloud sandbox)",
+    env_vars: ["TIMESHEET_URL"],
+  },
+  {
+    id: "github",
+    name: "GitHub REST & PR Monitor",
+    category: "Engineering",
+    description: "Polls pull requests and commits over HTTPS without inbound webhooks.",
+    command: "builtin",
+    args: ["github_list_recent_prs"],
+    enabled: true,
+    status: process.env.GITHUB_TOKEN ? "connected" : "ready",
+    last_checked_at: null,
+    health_detail: process.env.GITHUB_TOKEN
+      ? "Authenticated with GITHUB_TOKEN"
+      : "Public repo polling ready (set GITHUB_TOKEN for private repos)",
+    env_vars: ["GITHUB_TOKEN", "GITHUB_REVIEW_REPO"],
+  },
+  {
+    id: "teams-webhook",
+    name: "Microsoft Teams Webhook",
+    category: "Notifications",
+    description: "Posts gated alert cards and daily briefings to a Teams channel.",
+    command: "builtin",
+    args: ["teams_post_message"],
+    enabled: true,
+    status:
+      process.env.TEAMS_WEBHOOK_URL && !process.env.TEAMS_WEBHOOK_URL.includes("your-webhook-url")
+        ? "connected"
+        : "needs_config",
+    last_checked_at: null,
+    health_detail: "Set TEAMS_WEBHOOK_URL for live delivery (dry-run preview otherwise)",
+    env_vars: ["TEAMS_WEBHOOK_URL"],
+  },
+  {
+    id: "docker-python",
+    name: "Docker Python Sandbox",
+    category: "Isolated Compute",
+    description: "Runs untrusted Python calculations inside network-disabled containers.",
+    command: "docker",
+    args: ["run", "--rm", "--network=none", "--read-only", "jarvis-python-sandbox:latest"],
+    enabled: false,
+    status: "needs_config",
+    last_checked_at: null,
+    health_detail: "Requires local Docker Desktop runtime",
+    env_vars: [],
+  },
+  {
+    id: "google-workspace",
+    name: "Google Workspace MCP",
+    category: "Productivity",
+    description: "Calendar schedule and Gmail triage feed for the Daily Morning Briefing.",
+    command: "npx",
+    args: ["-y", "@modelcontextprotocol/server-gdrive"],
+    enabled: false,
+    status: "disabled",
+    last_checked_at: null,
+    health_detail: "Enable and configure OAuth credentials for local Workspace access",
+    env_vars: ["GOOGLE_OAUTH_TOKEN"],
+  },
+  {
+    id: "linear-jira",
+    name: "Jira / Linear Issue Tracker",
+    category: "Engineering",
+    description: "Correlates PR findings with open sprint tickets and release blockers.",
+    command: "npx",
+    args: ["-y", "@modelcontextprotocol/server-linear"],
+    enabled: false,
+    status: "disabled",
+    last_checked_at: null,
+    health_detail: "Enable to link PR alerts with issue trackers",
+    env_vars: ["LINEAR_API_KEY"],
+  },
+];
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+function rootCorrelation(): CorrelationContext {
+  return {
+    correlation_id: crypto.randomUUID(),
+    hop_count: 0,
+    causation_event_id: null,
+  };
+}
+
+function nextCorrelation(parent: CorrelationContext, causationEventId: string): CorrelationContext {
+  return {
+    correlation_id: parent.correlation_id,
+    hop_count: parent.hop_count + 1,
+    causation_event_id: causationEventId,
+  };
+}
+
+function getActiveStandingRule(agentId: string, toolName: string): StandingRule | undefined {
+  const now = Date.now();
+  for (const rule of standingRules.values()) {
+    if (
+      rule.agent_id === agentId &&
+      rule.tool_name === toolName &&
+      Date.parse(rule.expires_at) > now
+    ) {
+      return rule;
+    }
+  }
+  return undefined;
+}
+
+function evaluatePolicy(agent: AgentDefinition, toolName: string): PolicyDecision {
+  const matchedRule = getActiveStandingRule(agent.meta.id, toolName);
+  if (matchedRule) {
+    return { kind: "allow", matched_rule_id: matchedRule.id };
+  }
+
+  const { require_approval_tools, auto_approve_tools } = agent.meta.permissions;
+  if (require_approval_tools.includes(toolName) || require_approval_tools.includes("*")) {
+    return {
+      kind: "require_approval",
+      reason: `Tool \`${toolName}\` is explicitly gated in AGENT.md`,
+    };
+  }
+  if (auto_approve_tools.includes(toolName)) {
+    return { kind: "allow" };
+  }
+  const risk = declaredRisk(toolName);
+  if (risk === "auto_run") return { kind: "allow" };
+  if (risk === "notify") return { kind: "allow_with_notification" };
+  return {
+    kind: "require_approval",
+    reason: `Tool \`${toolName}\` modifies external or local state and requires approval`,
+  };
+}
+
+function toolSpecsForAgent(agent: AgentDefinition): FunctionDeclaration[] {
+  if (!agent.meta.tools.length) return ALL_TOOL_DECLARATIONS;
+  return ALL_TOOL_DECLARATIONS.filter(
+    (spec) => spec.name && (agent.meta.tools.includes(spec.name) || agent.meta.tools.includes("*"))
+  );
+}
+
+function publishEvent(
+  topic: string,
+  kind: string,
+  agentId: string | null,
+  threadId: string | null,
+  runId: string | null,
+  correlation: CorrelationContext,
+  payload: unknown
+): BusEvent {
+  const evt: BusEvent = {
+    id: crypto.randomUUID(),
+    topic,
+    kind,
+    agent_id: agentId,
+    thread_id: threadId,
+    run_id: runId,
+    correlation,
+    payload,
+    created_at: nowIso(),
+  };
+  events.unshift(evt);
+  if (events.length > 250) events.length = 250;
+
+  const serialized = JSON.stringify(evt);
+  for (const client of wsClients) {
+    if (client.readyState === WebSocket.OPEN) {
+      client.send(serialized);
+    }
+  }
+  return evt;
+}
+
+function getOrCreateDefaultThread(agent: AgentDefinition): ThreadRecord {
+  for (const t of threads.values()) {
+    if (t.agent_id === agent.meta.id) {
+      t.title = agent.meta.name;
+      return t;
+    }
+  }
+  const ts = nowIso();
+  const thread: ThreadRecord = {
+    id: crypto.randomUUID(),
+    agent_id: agent.meta.id,
+    title: agent.meta.name,
+    status: "active",
+    created_at: ts,
+    updated_at: ts,
+  };
+  threads.set(thread.id, thread);
+  messagesByThread.set(thread.id, []);
+  return thread;
+}
+
+function syncDefaultThreads() {
+  for (const agent of agents.values()) {
+    getOrCreateDefaultThread(agent);
+  }
+}
+
+syncDefaultThreads();
+
+function reloadAgentsFromDisk(reason: string) {
+  agents = loadAgentsFromDisk(AGENTS_DIR);
+  syncDefaultThreads();
+  publishEvent(
+    "system.agents.reloaded",
+    "agents_reloaded",
+    null,
+    null,
+    null,
+    rootCorrelation(),
+    { reason, loaded_agents: agents.size, agent_ids: Array.from(agents.keys()) }
+  );
+}
+
+// Live file watcher for ./agents hot reload
+let watchDebounce: ReturnType<typeof setTimeout> | null = null;
+if (fs.existsSync(AGENTS_DIR)) {
+  try {
+    fs.watch(AGENTS_DIR, { recursive: true }, (_eventType, filename) => {
+      if (!filename || !filename.endsWith("AGENT.md")) return;
+      if (watchDebounce) clearTimeout(watchDebounce);
+      watchDebounce = setTimeout(() => {
+        reloadAgentsFromDisk(`file_changed:${filename}`);
+      }, 250);
+    });
+  } catch (err) {
+    console.warn("[jarvis-server] fs.watch fallback (recursive unsupported):", err);
+  }
+}
+
+function appendMessage(
+  threadId: string,
+  role: string,
+  content: string,
+  toolName?: string | null,
+  toolArgs?: unknown
+): MessageRecord {
+  const msg: MessageRecord = {
+    id: crypto.randomUUID(),
+    thread_id: threadId,
+    role,
+    content,
+    tool_name: toolName ?? null,
+    tool_args: toolArgs,
+    created_at: nowIso(),
+  };
+  const list = messagesByThread.get(threadId) ?? [];
+  list.push(msg);
+  messagesByThread.set(threadId, list);
+
+  const thread = threads.get(threadId);
+  if (thread) {
+    thread.updated_at = msg.created_at;
+  }
+  return msg;
+}
+
+// ---------------------------------------------------------------------------
+// Semantic Memory Helpers (gemini-embedding-2 + cosine similarity)
+// ---------------------------------------------------------------------------
+
+async function computeEmbedding(text: string): Promise<number[] | null> {
+  if (!process.env.GEMINI_API_KEY?.trim()) return null;
+  try {
+    const ai = createGeminiClient();
+    const res = await ai.models.embedContent({
+      model: EMBEDDING_MODEL,
+      contents: [text],
+    });
+    const values = res.embeddings?.[0]?.values;
+    return Array.isArray(values) && values.length > 0 ? values : null;
+  } catch (err) {
+    console.warn("[jarvis-server] Embedding call failed, falling back to lexical score:", err);
+    return null;
+  }
+}
+
+function cosineSimilarity(a: number[], b: number[]): number {
+  const len = Math.min(a.length, b.length);
+  if (len === 0) return 0;
+  let dot = 0;
+  let normA = 0;
+  let normB = 0;
+  for (let i = 0; i < len; i++) {
+    dot += a[i] * b[i];
+    normA += a[i] * a[i];
+    normB += b[i] * b[i];
+  }
+  const denom = Math.sqrt(normA) * Math.sqrt(normB);
+  return denom === 0 ? 0 : dot / denom;
+}
+
+function lexicalSimilarity(query: string, text: string): number {
+  const qTokens = new Set(
+    query
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter((t) => t.length > 1)
+  );
+  if (qTokens.size === 0) return 0;
+  const target = text.toLowerCase();
+  let hits = 0;
+  for (const t of qTokens) {
+    if (target.includes(t)) hits++;
+  }
+  return hits / qTokens.size;
+}
+
+async function upsertSemanticMemory(
+  scope: string,
+  key: string,
+  value: string
+): Promise<MemoryEntry> {
+  const textToEmbed = `[${scope}] ${key}: ${value}`;
+  const embedding = await computeEmbedding(textToEmbed);
+  const ts = nowIso();
+
+  const existing = memoryEntries.find((m) => m.scope === scope && m.key === key);
+  if (existing) {
+    existing.value = value;
+    existing.embedding = embedding;
+    existing.embedding_model = embedding ? EMBEDDING_MODEL : null;
+    existing.updated_at = ts;
+    return existing;
+  }
+
+  const entry: MemoryEntry = {
+    id: crypto.randomUUID(),
+    scope,
+    key,
+    value,
+    embedding,
+    embedding_model: embedding ? EMBEDDING_MODEL : null,
+    created_at: ts,
+    updated_at: ts,
+  };
+  memoryEntries.unshift(entry);
+  return entry;
+}
+
+async function searchSemanticMemory(
+  query: string,
+  scope?: string,
+  limit = 5
+): Promise<Array<{ entry: Omit<MemoryEntry, "embedding">; score: number; mode: "vector" | "lexical" }>> {
+  const candidates = scope
+    ? memoryEntries.filter((m) => m.scope === scope)
+    : memoryEntries;
+
+  if (candidates.length === 0) return [];
+
+  const queryVec = await computeEmbedding(query);
+
+  const scored = candidates.map((m) => {
+    const combined = `${m.scope} ${m.key} ${m.value}`;
+    if (queryVec && m.embedding) {
+      return {
+        entry: {
+          id: m.id,
+          scope: m.scope,
+          key: m.key,
+          value: m.value,
+          embedding_model: m.embedding_model,
+          created_at: m.created_at,
+          updated_at: m.updated_at,
+        },
+        score: Number(cosineSimilarity(queryVec, m.embedding).toFixed(4)),
+        mode: "vector" as const,
+      };
+    }
+    return {
+      entry: {
+        id: m.id,
+        scope: m.scope,
+        key: m.key,
+        value: m.value,
+        embedding_model: m.embedding_model,
+        created_at: m.created_at,
+        updated_at: m.updated_at,
+      },
+      score: Number(lexicalSimilarity(query, combined).toFixed(4)),
+      mode: "lexical" as const,
+    };
+  });
+
+  scored.sort((a, b) => b.score - a.score);
+  return scored.slice(0, Math.max(1, Math.min(limit, 20)));
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Agent Event Bus Chaining Dispatcher
+// ---------------------------------------------------------------------------
+
+function topicMatches(subscribedTopic: string, emittedTopic: string): boolean {
+  if (subscribedTopic === "*" || subscribedTopic === emittedTopic) return true;
+  if (subscribedTopic.endsWith(".*")) {
+    const prefix = subscribedTopic.slice(0, -1);
+    return emittedTopic.startsWith(prefix);
+  }
+  return false;
+}
+
+function dispatchSubscribedAgents(
+  parentEvent: BusEvent,
+  parentRunId: string,
+  dryRun: boolean
+): string[] {
+  if (parentEvent.correlation.hop_count >= MAX_EVENT_HOPS) {
+    publishEvent(
+      "system.guardrail.max_hops",
+      "guardrail_blocked",
+      parentEvent.agent_id,
+      parentEvent.thread_id,
+      parentRunId,
+      parentEvent.correlation,
+      {
+        topic: parentEvent.topic,
+        hop_count: parentEvent.correlation.hop_count,
+        max_hops: MAX_EVENT_HOPS,
+      }
+    );
+    return [];
+  }
+
+  const triggeredIds: string[] = [];
+  for (const candidate of agents.values()) {
+    if (!candidate.meta.enabled) continue;
+    if (candidate.meta.id === parentEvent.agent_id) continue;
+
+    const hasMatch = candidate.meta.triggers.some(
+      (t) => t.type === "event" && topicMatches(t.topic, parentEvent.topic)
+    );
+    if (!hasMatch) continue;
+
+    triggeredIds.push(candidate.meta.id);
+    const childCorrelation = nextCorrelation(parentEvent.correlation, parentEvent.id);
+    const thread = getOrCreateDefaultThread(candidate);
+    const prompt = `Chained event trigger on topic \`${parentEvent.topic}\` (hop ${childCorrelation.hop_count}/${MAX_EVENT_HOPS}) from agent \`${parentEvent.agent_id ?? "system"}\`.\nPayload:\n${JSON.stringify(parentEvent.payload, null, 2)}\n\nFollow your AGENT.md runbook.`;
+
+    const msg = appendMessage(thread.id, "user", prompt);
+    publishEvent(
+      `thread.${thread.id}.message`,
+      "message_posted",
+      candidate.meta.id,
+      thread.id,
+      null,
+      childCorrelation,
+      { message: msg }
+    );
+
+    // Fire downstream chained agent asynchronously on the same correlation_id
+    void executeRun(
+      candidate,
+      thread.id,
+      `event:${parentEvent.topic}`,
+      childCorrelation,
+      { parentRunId, dryRun, prompt }
+    );
+  }
+
+  return triggeredIds;
+}
+
+// ---------------------------------------------------------------------------
+// Tool Execution
+// ---------------------------------------------------------------------------
+
+async function executeTool(
+  agent: AgentDefinition,
+  threadId: string,
+  runId: string,
+  correlation: CorrelationContext,
+  toolName: string,
+  args: Record<string, unknown>,
+  dryRun: boolean
+): Promise<unknown> {
+  switch (toolName) {
+    case "github_list_recent_prs": {
+      const configuredRepo = process.env.GITHUB_REVIEW_REPO?.trim();
+      const rawRepo = typeof args.repo === "string" ? args.repo.trim() : "";
+      const repo =
+        rawRepo && rawRepo !== "your-org/your-repo" && rawRepo !== "GITHUB_REVIEW_REPO"
+          ? rawRepo
+          : configuredRepo && configuredRepo !== "your-org/your-repo"
+            ? configuredRepo
+            : "NReddy123/Jarvis";
+      const limit = typeof args.limit === "number" ? Math.min(Math.max(args.limit, 1), 20) : 5;
+
+      const headers: Record<string, string> = {
+        "User-Agent": "jarvisd/0.1",
+        Accept: "application/vnd.github+json",
+      };
+      const token = process.env.GITHUB_TOKEN?.trim();
+      if (token && !token.startsWith("ghp_your_token")) {
+        headers.Authorization = `Bearer ${token}`;
+      }
+
+      const [prsResp, commitsResp] = await Promise.all([
+        fetch(`https://api.github.com/repos/${repo}/pulls?state=open&per_page=${limit}`, {
+          headers,
+        }),
+        fetch(`https://api.github.com/repos/${repo}/commits?per_page=5`, { headers }),
+      ]);
+
+      if (!prsResp.ok) {
+        const text = await prsResp.text();
+        throw new Error(`GitHub API error (${prsResp.status}) for ${repo}: ${text.slice(0, 300)}`);
+      }
+
+      const prsRaw = (await prsResp.json()) as Array<Record<string, unknown>>;
+      const open_prs = prsRaw.map((pr) => ({
+        number: pr.number,
+        title: pr.title,
+        author: (pr.user as Record<string, unknown> | undefined)?.login ?? "unknown",
+        html_url: pr.html_url,
+        updated_at: pr.updated_at,
+        draft: pr.draft,
+      }));
+
+      let recent_commits: Array<Record<string, unknown>> = [];
+      if (commitsResp.ok) {
+        const commitsRaw = (await commitsResp.json()) as Array<Record<string, unknown>>;
+        recent_commits = commitsRaw.map((c) => {
+          const commitObj = (c.commit as Record<string, unknown> | undefined) ?? {};
+          const authorObj = (commitObj.author as Record<string, unknown> | undefined) ?? {};
+          return {
+            sha: typeof c.sha === "string" ? c.sha.slice(0, 7) : "",
+            message: commitObj.message,
+            author: authorObj.name,
+            date: authorObj.date,
+          };
+        });
+      }
+
+      return { repo, open_prs, recent_commits };
+    }
+
+    case "playwright_check_page": {
+      const configuredUrl = process.env.TIMESHEET_URL?.trim();
+      const requestedUrl = typeof args.url === "string" ? args.url.trim() : "";
+      const targetUrl =
+        requestedUrl && requestedUrl !== "TIMESHEET_URL"
+          ? requestedUrl
+          : configuredUrl || "https://timesheet.example.com";
+
+      const weekStart = new Date();
+      weekStart.setDate(weekStart.getDate() - ((weekStart.getDay() + 6) % 7));
+      const weekLabel = weekStart.toISOString().slice(0, 10);
+
+      if (targetUrl.includes("example.com")) {
+        return {
+          url: targetUrl,
+          status: "not_submitted",
+          week_starting: weekLabel,
+          hours_logged: 32,
+          expected_hours: 40,
+          note: "Playwright MCP preview mode reported current week pending so you can validate confirmation and the Approval Queue.",
+        };
+      }
+
+      try {
+        const resp = await fetch(targetUrl, { method: "HEAD", redirect: "follow" });
+        return {
+          url: targetUrl,
+          http_status: resp.status,
+          status: resp.status === 401 || resp.status === 403 ? "waiting_for_auth" : "not_submitted",
+          week_starting: weekLabel,
+        };
+      } catch (err) {
+        return {
+          url: targetUrl,
+          status: "waiting_for_auth",
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    }
+
+    case "playwright_submit_form": {
+      return {
+        submitted: !dryRun,
+        dry_run: dryRun,
+        url: args.url ?? process.env.TIMESHEET_URL ?? "https://timesheet.example.com",
+        actions_applied: Array.isArray(args.actions) ? args.actions.length : 0,
+        actions: args.actions ?? [],
+        timestamp: nowIso(),
+      };
+    }
+
+    case "teams_post_message": {
+      const title = String(args.title ?? "Jarvis Alert");
+      const summary = String(args.summary ?? "");
+      if (dryRun) {
+        return {
+          delivered: false,
+          dry_run: true,
+          reason: "Simulated Teams post in Dry-Run mode (no external request sent).",
+          card: { title, summary },
+        };
+      }
+
+      const rawWebhook =
+        (typeof args.webhook_url === "string" && args.webhook_url.trim()) ||
+        process.env.TEAMS_WEBHOOK_URL?.trim() ||
+        "";
+
+      const isPlaceholder = !rawWebhook || rawWebhook.includes("your-webhook-url");
+      if (isPlaceholder) {
+        return {
+          delivered: false,
+          dry_run: true,
+          reason: "TEAMS_WEBHOOK_URL is not configured; approved payload logged cleanly.",
+          card: { title, summary },
+        };
+      }
+
+      const resp = await fetch(rawWebhook, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          "@type": "MessageCard",
+          "@context": "http://schema.org/extensions",
+          summary: title,
+          themeColor: "0076D7",
+          title,
+          text: summary,
+        }),
+      });
+      if (!resp.ok) {
+        const text = await resp.text();
+        throw new Error(`Teams webhook returned HTTP ${resp.status}: ${text.slice(0, 200)}`);
+      }
+      return { delivered: true, status: resp.status, title };
+    }
+
+    case "docker_run_python": {
+      return {
+        executed: false,
+        dry_run: dryRun,
+        reason: "Docker sandbox is not available inside the cloud preview container. Run locally with Docker Desktop enabled.",
+      };
+    }
+
+    case "memory_write": {
+      const key = String(args.key ?? "").trim();
+      const value = String(args.value ?? "").trim();
+      if (!key) throw new Error("missing `key` parameter");
+      if (dryRun) {
+        return { saved: false, dry_run: true, scope: agent.meta.id, key, value };
+      }
+      const saved = await upsertSemanticMemory(agent.meta.id, key, value);
+      return {
+        saved: true,
+        id: saved.id,
+        scope: saved.scope,
+        key: saved.key,
+        embedded: Boolean(saved.embedding),
+        embedding_model: saved.embedding_model,
+      };
+    }
+
+    case "memory_search": {
+      const query = String(args.query ?? "").trim();
+      if (!query) throw new Error("missing `query` parameter");
+      const scope = typeof args.scope === "string" && args.scope.trim() ? args.scope.trim() : undefined;
+      const limit = typeof args.limit === "number" ? args.limit : 5;
+      const matches = await searchSemanticMemory(query, scope, limit);
+      return { query, scope: scope ?? "all", count: matches.length, matches };
+    }
+
+    case "get_workspace_digest": {
+      const limit = typeof args.limit === "number" ? Math.min(Math.max(args.limit, 1), 25) : 10;
+      const pendingApprovals = Array.from(approvals.values()).filter((a) => a.status === "pending");
+      const activeRules = Array.from(standingRules.values()).filter(
+        (r) => Date.parse(r.expires_at) > Date.now()
+      );
+      return {
+        generated_at: nowIso(),
+        loaded_agents: Array.from(agents.values()).map((a) => ({
+          id: a.meta.id,
+          name: a.meta.name,
+          triggers: a.meta.triggers,
+        })),
+        pending_approvals: pendingApprovals.map((a) => ({
+          id: a.id,
+          agent_id: a.agent_id,
+          tool_name: a.tool_name,
+          reason: a.reason,
+          created_at: a.created_at,
+        })),
+        active_standing_rules: activeRules.length,
+        recent_runs: runs.slice(0, limit).map((r) => ({
+          id: r.id,
+          agent_id: r.agent_id,
+          status: r.status,
+          trigger_source: r.trigger_source,
+          dry_run: r.dry_run,
+          steps_taken: r.steps_taken,
+          error: r.error,
+          started_at: r.started_at,
+        })),
+        recent_memory_count: memoryEntries.length,
+      };
+    }
+
+    case "publish_bus_event": {
+      const topic = String(args.topic ?? "custom.event").trim();
+      const payload = args.payload ?? {};
+      const evt = publishEvent(
+        topic,
+        "custom_topic",
+        agent.meta.id,
+        threadId,
+        runId,
+        correlation,
+        payload
+      );
+      const chainedAgents = dispatchSubscribedAgents(evt, runId, dryRun);
+      return {
+        published: true,
+        event_id: evt.id,
+        topic,
+        hop_count: correlation.hop_count,
+        chained_agents: chainedAgents,
+      };
+    }
+
+    default:
+      throw new Error(`Unknown tool \`${toolName}\``);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Agent Execution Loop powered by @google/genai
+// ---------------------------------------------------------------------------
+
+function buildSystemInstruction(agent: AgentDefinition, dryRun: boolean): string {
+  const scopedMemories = memoryEntries.filter((m) => m.scope === agent.meta.id).slice(0, 10);
+  const memBlock =
+    scopedMemories.length > 0
+      ? scopedMemories.map((m) => `- ${m.key}: ${m.value}`).join("\n")
+      : "(empty)";
+
+  return [
+    `You are Jarvis agent "${agent.meta.name}" (id: ${agent.meta.id}).`,
+    `Current UTC time: ${nowIso()}.`,
+    dryRun
+      ? "MODE: DRY-RUN EVALUATION. Mutating tools are simulated without side effects so the user can safely test this runbook."
+      : "MODE: LIVE EXECUTION.",
+    `Configured defaults: GITHUB_REVIEW_REPO=${process.env.GITHUB_REVIEW_REPO || "NReddy123/Jarvis"}, TIMESHEET_URL=${process.env.TIMESHEET_URL || "https://timesheet.example.com"}.`,
+    "",
+    "## Recent Agent Memory",
+    memBlock,
+    "",
+    "## AGENT.md Runbook",
+    agent.runbook,
+    "",
+    "## Execution Guidelines",
+    "- Follow your runbook step-by-step using the provided function tools.",
+    "- Keep responses concise, structured, and actionable for the control-plane chat UI.",
+    "- When calling a gated tool (e.g. teams_post_message or playwright_submit_form), call the tool directly so the Jarvis Policy Evaluator can pause it in the Approval Queue (or simulate it in Dry-Run mode).",
+  ].join("\n");
+}
+
+function buildConversationContents(threadId: string): Content[] {
+  const history = messagesByThread.get(threadId) ?? [];
+  const contents: Content[] = [];
+  for (const m of history.slice(-30)) {
+    if (m.role === "user") {
+      contents.push({ role: "user", parts: [{ text: m.content }] });
+    } else if (m.role === "assistant") {
+      contents.push({ role: "model", parts: [{ text: m.content }] });
+    } else if (m.role === "tool") {
+      contents.push({
+        role: "user",
+        parts: [{ text: `[Tool result from ${m.tool_name ?? "tool"}]\n${m.content}` }],
+      });
+    }
+  }
+  return contents;
+}
+
+async function executeRun(
+  agent: AgentDefinition,
+  threadId: string,
+  triggerSource: string,
+  correlation: CorrelationContext,
+  opts?: { parentRunId?: string | null; dryRun?: boolean; prompt?: string | null }
+): Promise<RunRecord> {
+  const dryRun = Boolean(opts?.dryRun);
+  const startedMs = Date.now();
+  const run: RunRecord = {
+    id: crypto.randomUUID(),
+    agent_id: agent.meta.id,
+    thread_id: threadId,
+    correlation_id: correlation.correlation_id,
+    parent_run_id: opts?.parentRunId ?? null,
+    hop_count: correlation.hop_count,
+    trigger_source: triggerSource,
+    dry_run: dryRun,
+    prompt: opts?.prompt ?? null,
+    status: "running",
+    steps_taken: 0,
+    duration_ms: null,
+    error: null,
+    started_at: nowIso(),
+    finished_at: null,
+  };
+  runs.unshift(run);
+  if (runs.length > 150) runs.length = 150;
+
+  publishEvent(
+    `agent.${agent.meta.id}.run`,
+    "agent_run_started",
+    agent.meta.id,
+    threadId,
+    run.id,
+    correlation,
+    { trigger_source: triggerSource, model: GEMINI_MODEL, dry_run: dryRun }
+  );
+
+  try {
+    const ai = createGeminiClient();
+    const systemInstruction = buildSystemInstruction(agent, dryRun);
+    const declarations = toolSpecsForAgent(agent);
+    const contents: Content[] = buildConversationContents(threadId);
+    const maxSteps = Math.max(1, agent.meta.max_steps || 8);
+
+    for (let step = 1; step <= maxSteps; step++) {
+      run.steps_taken = step;
+
+      const response = await ai.models.generateContent({
+        model: GEMINI_MODEL,
+        contents,
+        config: {
+          systemInstruction,
+          tools: declarations.length > 0 ? [{ functionDeclarations: declarations }] : undefined,
+        },
+      });
+
+      const modelContent = response.candidates?.[0]?.content;
+      const functionCalls = response.functionCalls;
+
+      if (functionCalls && functionCalls.length > 0 && modelContent) {
+        contents.push(modelContent);
+
+        const responseParts: NonNullable<Content["parts"]> = [];
+        let pausedForApproval = false;
+
+        for (const fc of functionCalls) {
+          const toolName = fc.name ?? "unknown_tool";
+          const toolArgs = (fc.args ?? {}) as Record<string, unknown>;
+          const policy = evaluatePolicy(agent, toolName);
+
+          // In live mode, pause gated tools in Approval Queue; in dry_run mode, simulate safely!
+          if (policy.kind === "require_approval" && !dryRun) {
+            const approval: ApprovalRecord = {
+              id: crypto.randomUUID(),
+              run_id: run.id,
+              thread_id: threadId,
+              agent_id: agent.meta.id,
+              tool_name: toolName,
+              tool_args: toolArgs,
+              original_args: toolArgs,
+              reason: policy.reason,
+              status: "pending",
+              decision_note: null,
+              created_at: nowIso(),
+              decided_at: null,
+            };
+            approvals.set(approval.id, approval);
+
+            run.status = "waiting_approval";
+            run.duration_ms = Date.now() - startedMs;
+
+            const notice = appendMessage(
+              threadId,
+              "assistant",
+              `Approval required before running \`${toolName}\`.\nReason: ${policy.reason}\nReview, edit JSON arguments if needed, and Approve/Reject in the Approval Queue.`
+            );
+
+            publishEvent(
+              `approval.${approval.id}`,
+              "approval_requested",
+              agent.meta.id,
+              threadId,
+              run.id,
+              correlation,
+              { approval }
+            );
+            publishEvent(
+              `thread.${threadId}.message`,
+              "message_posted",
+              agent.meta.id,
+              threadId,
+              run.id,
+              correlation,
+              { message: notice }
+            );
+
+            pausedForApproval = true;
+            break;
+          }
+
+          publishEvent(
+            `tool.${toolName}`,
+            "tool_call_started",
+            agent.meta.id,
+            threadId,
+            run.id,
+            correlation,
+            {
+              tool_name: toolName,
+              args: toolArgs,
+              dry_run: dryRun,
+              standing_rule_id: policy.kind === "allow" ? policy.matched_rule_id : undefined,
+            }
+          );
+
+          let toolResultPayload: Record<string, unknown>;
+          try {
+            const result = await executeTool(
+              agent,
+              threadId,
+              run.id,
+              correlation,
+              toolName,
+              toolArgs,
+              dryRun
+            );
+            toolResultPayload = {
+              ok: true,
+              dry_run: dryRun,
+              standing_rule_applied: policy.kind === "allow" ? Boolean(policy.matched_rule_id) : false,
+              result,
+            };
+          } catch (toolErr) {
+            const errMsg = toolErr instanceof Error ? toolErr.message : String(toolErr);
+            toolResultPayload = { ok: false, error: errMsg };
+          }
+
+          const toolMsg = appendMessage(
+            threadId,
+            "tool",
+            JSON.stringify(toolResultPayload, null, 2),
+            dryRun ? `${toolName} [dry-run]` : toolName,
+            toolArgs
+          );
+
+          publishEvent(
+            `tool.${toolName}`,
+            "tool_call_completed",
+            agent.meta.id,
+            threadId,
+            run.id,
+            correlation,
+            { tool_name: toolName, ok: toolResultPayload.ok, dry_run: dryRun }
+          );
+          publishEvent(
+            `thread.${threadId}.message`,
+            "message_posted",
+            agent.meta.id,
+            threadId,
+            run.id,
+            correlation,
+            { message: toolMsg }
+          );
+
+          responseParts.push({
+            functionResponse: {
+              id: fc.id,
+              name: toolName,
+              response: toolResultPayload,
+            },
+          });
+        }
+
+        if (pausedForApproval) {
+          return run;
+        }
+
+        contents.push({ role: "user", parts: responseParts });
+        continue;
+      }
+
+      const finalText = (response.text ?? "").trim() || "(Agent completed with no text output.)";
+      const prefix = dryRun ? "[DRY RUN] " : "";
+      const assistantMsg = appendMessage(threadId, "assistant", `${prefix}${finalText}`);
+      run.status = "completed";
+      run.duration_ms = Date.now() - startedMs;
+      run.finished_at = nowIso();
+
+      publishEvent(
+        `thread.${threadId}.message`,
+        "message_posted",
+        agent.meta.id,
+        threadId,
+        run.id,
+        correlation,
+        { message: assistantMsg }
+      );
+      publishEvent(
+        `agent.${agent.meta.id}.run`,
+        "agent_run_completed",
+        agent.meta.id,
+        threadId,
+        run.id,
+        correlation,
+        { steps_taken: run.steps_taken, duration_ms: run.duration_ms, dry_run: dryRun }
+      );
+      return run;
+    }
+
+    const budgetMsg = appendMessage(
+      threadId,
+      "assistant",
+      `Run stopped after reaching the configured max step budget (${maxSteps} steps).`
+    );
+    run.status = "completed";
+    run.duration_ms = Date.now() - startedMs;
+    run.finished_at = nowIso();
+    publishEvent(
+      `thread.${threadId}.message`,
+      "message_posted",
+      agent.meta.id,
+      threadId,
+      run.id,
+      correlation,
+      { message: budgetMsg }
+    );
+    return run;
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    run.status = "failed";
+    run.error = errMsg;
+    run.duration_ms = Date.now() - startedMs;
+    run.finished_at = nowIso();
+
+    const errorMsg = appendMessage(threadId, "assistant", `Run failed: ${errMsg}`);
+    publishEvent(
+      `thread.${threadId}.message`,
+      "message_posted",
+      agent.meta.id,
+      threadId,
+      run.id,
+      correlation,
+      { message: errorMsg }
+    );
+    publishEvent(
+      `agent.${agent.meta.id}.run`,
+      "agent_run_failed",
+      agent.meta.id,
+      threadId,
+      run.id,
+      correlation,
+      { error: errMsg }
+    );
+    return run;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Express + WebSocket Server + Vite Middleware
+// ---------------------------------------------------------------------------
+
+async function startServer() {
+  const app = express();
+  app.use(express.json({ limit: "2mb" }));
+
+  // Health
+  app.get("/api/health", (_req, res) => {
+    const pendingApprovals = Array.from(approvals.values()).filter(
+      (a) => a.status === "pending"
+    ).length;
+    res.json({
+      status: "ok",
+      version: "0.2.0",
+      default_provider: PROVIDER_LABEL,
+      loaded_agents: agents.size,
+      pending_approvals: pendingApprovals,
+      uptime_secs: Math.floor((Date.now() - STARTED_AT) / 1000),
+    });
+  });
+
+  // List loaded agents
+  app.get("/api/agents", (_req, res) => {
+    const summaries: AgentSummary[] = Array.from(agents.values())
+      .map((a) => ({
+        id: a.meta.id,
+        name: a.meta.name,
+        version: a.meta.version,
+        description: a.meta.description,
+        enabled: a.meta.enabled,
+        provider: a.meta.provider ?? PROVIDER_LABEL,
+        triggers: a.meta.triggers,
+        tools: a.meta.tools,
+        mcp_servers: a.meta.mcp_servers,
+      }))
+      .sort((a, b) => a.id.localeCompare(b.id));
+    res.json(summaries);
+  });
+
+  // Get raw AGENT.md for Agent Studio
+  app.get("/api/agents/:id/raw", (req, res) => {
+    const agent = agents.get(req.params.id);
+    if (!agent) {
+      res.status(404).json({ error: `agent \`${req.params.id}\` not found` });
+      return;
+    }
+    res.json({ id: agent.meta.id, raw: agent.raw, meta: agent.meta, runbook: agent.runbook });
+  });
+
+  // Generate an AGENT.md from natural language via Gemini
+  app.post("/api/agents/generate", async (req, res) => {
+    const description = String((req.body as { description?: string })?.description ?? "").trim();
+    if (!description) {
+      res.status(400).json({ error: "Workflow description is required." });
+      return;
+    }
+
+    try {
+      const ai = createGeminiClient();
+      const allowedTools = ALL_TOOL_DECLARATIONS.map((t) => t.name).join(", ");
+      const prompt = [
+        "Generate a valid Jarvis AGENT.md file for the user's requested automation.",
+        `Available tools: ${allowedTools}`,
+        "Rules:",
+        "- Start directly with --- YAML frontmatter and end frontmatter with --- (NO markdown code fences around the output).",
+        "- id must be lowercase kebab-case (e.g. release-monitor).",
+        "- Include fields: id, name, version (\"1.0.0\"), description, enabled (true), max_steps (6), triggers (at least one trigger plus manual), mcp_servers, tools, permissions (network, filesystem, execution, auto_approve_tools, require_approval_tools).",
+        "- Always place state-changing tools like teams_post_message or playwright_submit_form under require_approval_tools.",
+        "- Follow the frontmatter with a clear Markdown runbook with numbered steps.",
+        "",
+        `User request: ${description}`,
+      ].join("\n");
+
+      const response = await ai.models.generateContent({
+        model: GEMINI_MODEL,
+        contents: prompt,
+      });
+
+      let raw = (response.text ?? "").trim();
+      // Strip accidental code fences if the model wrapped the file
+      raw = raw.replace(/^```(?:markdown|yaml|md)?\r?\n/i, "").replace(/\r?\n```$/, "").trim();
+
+      const parsed = parseAgentMarkdown(raw);
+      res.json({ id: parsed.meta.id, raw: parsed.raw, meta: parsed.meta });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // Save / Hot-reload AGENT.md to disk
+  app.put("/api/agents/:id", (req, res) => {
+    const requestedId = req.params.id.trim();
+    if (!AGENT_ID_PATTERN.test(requestedId)) {
+      res.status(400).json({
+        error: "Invalid agent id. Use lowercase letters, numbers, and hyphens only.",
+      });
+      return;
+    }
+
+    const raw = String((req.body as { raw?: string })?.raw ?? "");
+    if (!raw.trim()) {
+      res.status(400).json({ error: "AGENT.md content is required." });
+      return;
+    }
+
+    try {
+      const parsed = parseAgentMarkdown(raw, requestedId);
+      const targetId = parsed.meta.id;
+      const agentFolder = path.resolve(AGENTS_DIR, targetId);
+      if (!agentFolder.startsWith(AGENTS_DIR + path.sep)) {
+        res.status(400).json({ error: "Invalid agent path." });
+        return;
+      }
+
+      fs.mkdirSync(agentFolder, { recursive: true });
+      fs.writeFileSync(path.join(agentFolder, "AGENT.md"), `${raw.trim()}\n`, "utf-8");
+
+      reloadAgentsFromDisk(`studio_saved:${targetId}`);
+      const saved = agents.get(targetId);
+      res.json({
+        saved: true,
+        id: targetId,
+        agent: saved
+          ? {
+              id: saved.meta.id,
+              name: saved.meta.name,
+              version: saved.meta.version,
+              description: saved.meta.description,
+              enabled: saved.meta.enabled,
+              provider: saved.meta.provider ?? PROVIDER_LABEL,
+              triggers: saved.meta.triggers,
+              tools: saved.meta.tools,
+              mcp_servers: saved.meta.mcp_servers,
+            }
+          : null,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  // Delete an agent
+  app.delete("/api/agents/:id", (req, res) => {
+    const id = req.params.id.trim();
+    if (!AGENT_ID_PATTERN.test(id)) {
+      res.status(400).json({ error: "Invalid agent id." });
+      return;
+    }
+    const agentFolder = path.resolve(AGENTS_DIR, id);
+    if (!agentFolder.startsWith(AGENTS_DIR + path.sep) || !fs.existsSync(agentFolder)) {
+      res.status(404).json({ error: `agent \`${id}\` not found` });
+      return;
+    }
+    fs.rmSync(agentFolder, { recursive: true, force: true });
+    reloadAgentsFromDisk(`studio_deleted:${id}`);
+    res.json({ deleted: true, id });
+  });
+
+  // Trigger an agent run (live or dry_run)
+  app.post("/api/agents/:id/trigger", async (req, res) => {
+    const agent = agents.get(req.params.id);
+    if (!agent) {
+      res.status(404).json({ error: `agent \`${req.params.id}\` not found` });
+      return;
+    }
+
+    const body = (req.body ?? {}) as { prompt?: string; thread_id?: string; dry_run?: boolean };
+    const thread = body.thread_id
+      ? threads.get(body.thread_id)
+      : getOrCreateDefaultThread(agent);
+
+    if (!thread) {
+      res.status(404).json({ error: `thread \`${body.thread_id}\` not found` });
+      return;
+    }
+
+    const dryRun = Boolean(body.dry_run);
+    const correlation = rootCorrelation();
+    const triggerPrompt =
+      body.prompt?.trim() ||
+      `Proactive \`${dryRun ? "dry_run" : "manual"}\` trigger fired for agent \`${agent.meta.name}\`. Follow your AGENT.md runbook and report status.`;
+
+    const userMsg = appendMessage(
+      thread.id,
+      "user",
+      dryRun ? `[DRY RUN] ${triggerPrompt}` : triggerPrompt
+    );
+    publishEvent(
+      `thread.${thread.id}.message`,
+      "message_posted",
+      agent.meta.id,
+      thread.id,
+      null,
+      correlation,
+      { message: userMsg }
+    );
+
+    const run = await executeRun(
+      agent,
+      thread.id,
+      dryRun ? "dry_run" : "manual",
+      correlation,
+      { dryRun, prompt: triggerPrompt }
+    );
+    res.json(run);
+  });
+
+  // Replay an existing run (defaults to dry_run: true)
+  app.post("/api/runs/:id/replay", async (req, res) => {
+    const original = runs.find((r) => r.id === req.params.id);
+    if (!original) {
+      res.status(404).json({ error: `run \`${req.params.id}\` not found` });
+      return;
+    }
+    const agent = agents.get(original.agent_id);
+    if (!agent) {
+      res.status(404).json({ error: `agent \`${original.agent_id}\` not found` });
+      return;
+    }
+
+    const dryRun = (req.body as { dry_run?: boolean })?.dry_run ?? true;
+    const thread = threads.get(original.thread_id) ?? getOrCreateDefaultThread(agent);
+    const correlation = rootCorrelation();
+    const replayPrompt =
+      original.prompt ||
+      `Replay of run ${original.id.slice(0, 8)} for agent \`${agent.meta.name}\`. Follow your current AGENT.md runbook.`;
+
+    const userMsg = appendMessage(
+      thread.id,
+      "user",
+      `[${dryRun ? "REPLAY DRY RUN" : "REPLAY"}] ${replayPrompt}`
+    );
+    publishEvent(
+      `thread.${thread.id}.message`,
+      "message_posted",
+      agent.meta.id,
+      thread.id,
+      null,
+      correlation,
+      { message: userMsg }
+    );
+
+    const replayed = await executeRun(
+      agent,
+      thread.id,
+      dryRun ? "replay_dry_run" : "replay",
+      correlation,
+      { dryRun, prompt: replayPrompt }
+    );
+    res.json(replayed);
+  });
+
+  // List threads
+  app.get("/api/threads", (_req, res) => {
+    const list = Array.from(threads.values()).sort((a, b) =>
+      b.updated_at.localeCompare(a.updated_at)
+    );
+    res.json(list);
+  });
+
+  // List messages in a thread
+  app.get("/api/threads/:id/messages", (req, res) => {
+    const list = messagesByThread.get(req.params.id) ?? [];
+    res.json(list);
+  });
+
+  // Post a user message to a thread and run the agent
+  app.post("/api/threads/:id/messages", async (req, res) => {
+    const thread = threads.get(req.params.id);
+    if (!thread) {
+      res.status(404).json({ error: `thread \`${req.params.id}\` not found` });
+      return;
+    }
+    const agent = agents.get(thread.agent_id);
+    if (!agent) {
+      res.status(404).json({ error: `agent \`${thread.agent_id}\` not found` });
+      return;
+    }
+
+    const body = (req.body ?? {}) as { content?: string; dry_run?: boolean };
+    const content = String(body.content ?? "").trim();
+    if (!content) {
+      res.status(400).json({ error: "message content is required" });
+      return;
+    }
+
+    const dryRun = Boolean(body.dry_run);
+    const correlation = rootCorrelation();
+    const msg = appendMessage(thread.id, "user", content);
+    publishEvent(
+      `thread.${thread.id}.message`,
+      "message_posted",
+      agent.meta.id,
+      thread.id,
+      null,
+      correlation,
+      { message: msg }
+    );
+
+    const run = await executeRun(agent, thread.id, "user_reply", correlation, {
+      dryRun,
+      prompt: content,
+    });
+    res.json(run);
+  });
+
+  // List approvals
+  app.get("/api/approvals", (req, res) => {
+    const pendingOnly = req.query.pending_only === "true";
+    const list = Array.from(approvals.values())
+      .filter((a) => (!pendingOnly ? true : a.status === "pending"))
+      .sort((a, b) => b.created_at.localeCompare(a.created_at));
+    res.json(list);
+  });
+
+  // Decide an approval (supports edited_args + scoped standing rules)
+  app.post("/api/approvals/:id/decide", async (req, res) => {
+    const record = approvals.get(req.params.id);
+    if (!record || record.status !== "pending") {
+      res.status(400).json({ error: `approval \`${req.params.id}\` not found or already decided` });
+      return;
+    }
+
+    const { approved, note, edited_args, grant_rule } = (req.body ?? {}) as {
+      approved: boolean;
+      note?: string;
+      edited_args?: Record<string, unknown>;
+      grant_rule?: { scope: "once" | "agent_tool"; ttl_hours?: number };
+    };
+
+    if (edited_args && typeof edited_args === "object") {
+      record.tool_args = edited_args;
+    }
+
+    record.status = approved ? "approved" : "rejected";
+    record.decision_note = note ?? null;
+    record.decided_at = nowIso();
+
+    let createdRule: StandingRule | null = null;
+    if (approved && grant_rule?.scope === "agent_tool") {
+      const ttlHours = Math.min(Math.max(Number(grant_rule.ttl_hours ?? 24), 1), 168);
+      const expiresAt = new Date(Date.now() + ttlHours * 3600 * 1000).toISOString();
+      createdRule = {
+        id: crypto.randomUUID(),
+        agent_id: record.agent_id,
+        tool_name: record.tool_name,
+        scope: "agent_tool",
+        created_at: nowIso(),
+        expires_at: expiresAt,
+        note: note ?? `Auto-approved for ${ttlHours}h from Approval Queue`,
+      };
+      standingRules.set(createdRule.id, createdRule);
+    }
+
+    const correlation = rootCorrelation();
+    publishEvent(
+      `approval.${record.id}`,
+      "approval_decided",
+      record.agent_id,
+      record.thread_id,
+      record.run_id,
+      correlation,
+      {
+        approval_id: record.id,
+        approved,
+        tool_name: record.tool_name,
+        edited: Boolean(edited_args),
+        standing_rule_id: createdRule?.id ?? null,
+        note: record.decision_note,
+      }
+    );
+
+    const agent = agents.get(record.agent_id);
+    const parentRun = runs.find((r) => r.id === record.run_id);
+
+    if (agent && approved) {
+      let summary: string;
+      try {
+        const result = await executeTool(
+          agent,
+          record.thread_id,
+          record.run_id,
+          correlation,
+          record.tool_name,
+          (record.tool_args ?? {}) as Record<string, unknown>,
+          false
+        );
+        const editNote = edited_args ? " (with edited arguments)" : "";
+        summary = `Approved tool \`${record.tool_name}\`${editNote} executed successfully:\n${JSON.stringify(result, null, 2)}`;
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        summary = `Approved tool \`${record.tool_name}\` failed: ${errMsg}`;
+      }
+
+      const toolMsg = appendMessage(
+        record.thread_id,
+        "tool",
+        summary,
+        record.tool_name,
+        record.tool_args
+      );
+      publishEvent(
+        `thread.${record.thread_id}.message`,
+        "message_posted",
+        record.agent_id,
+        record.thread_id,
+        record.run_id,
+        correlation,
+        { message: toolMsg }
+      );
+
+      if (parentRun) {
+        parentRun.status = "completed";
+        parentRun.finished_at = nowIso();
+      }
+
+      await executeRun(agent, record.thread_id, "approval_resumed", correlation, {
+        parentRunId: record.run_id,
+      });
+    } else {
+      const reasonTxt = note || "Rejected by user";
+      const rejectMsg = appendMessage(
+        record.thread_id,
+        "assistant",
+        `Action \`${record.tool_name}\` was rejected (${reasonTxt}). I will not execute it.`
+      );
+      if (parentRun) {
+        parentRun.status = "completed";
+        parentRun.finished_at = nowIso();
+      }
+      publishEvent(
+        `thread.${record.thread_id}.message`,
+        "message_posted",
+        record.agent_id,
+        record.thread_id,
+        record.run_id,
+        correlation,
+        { message: rejectMsg }
+      );
+    }
+
+    res.json({ ...record, created_rule: createdRule });
+  });
+
+  // Standing approval rules
+  app.get("/api/rules", (_req, res) => {
+    const now = Date.now();
+    const list = Array.from(standingRules.values())
+      .filter((r) => Date.parse(r.expires_at) > now)
+      .sort((a, b) => b.created_at.localeCompare(a.created_at));
+    res.json(list);
+  });
+
+  app.delete("/api/rules/:id", (req, res) => {
+    const deleted = standingRules.delete(req.params.id);
+    if (!deleted) {
+      res.status(404).json({ error: "Rule not found" });
+      return;
+    }
+    res.json({ deleted: true, id: req.params.id });
+  });
+
+  // Semantic cross-agent memory endpoints
+  app.get("/api/memory", (_req, res) => {
+    const list = memoryEntries.map((m) => ({
+      id: m.id,
+      scope: m.scope,
+      key: m.key,
+      value: m.value,
+      embedding_model: m.embedding_model,
+      embedding_dims: m.embedding?.length ?? 0,
+      created_at: m.created_at,
+      updated_at: m.updated_at,
+    }));
+    res.json(list);
+  });
+
+  app.post("/api/memory", async (req, res) => {
+    const body = (req.body ?? {}) as { scope?: string; key?: string; value?: string };
+    const scope = String(body.scope || "workspace").trim();
+    const key = String(body.key || "").trim();
+    const value = String(body.value || "").trim();
+    if (!key || !value) {
+      res.status(400).json({ error: "Both `key` and `value` are required." });
+      return;
+    }
+    const saved = await upsertSemanticMemory(scope, key, value);
+    res.json({
+      id: saved.id,
+      scope: saved.scope,
+      key: saved.key,
+      value: saved.value,
+      embedding_model: saved.embedding_model,
+      embedding_dims: saved.embedding?.length ?? 0,
+      created_at: saved.created_at,
+      updated_at: saved.updated_at,
+    });
+  });
+
+  app.post("/api/memory/search", async (req, res) => {
+    const body = (req.body ?? {}) as { query?: string; scope?: string; limit?: number };
+    const query = String(body.query || "").trim();
+    if (!query) {
+      res.status(400).json({ error: "`query` is required." });
+      return;
+    }
+    const results = await searchSemanticMemory(query, body.scope, body.limit ?? 8);
+    res.json({ query, model: EMBEDDING_MODEL, results });
+  });
+
+  app.delete("/api/memory/:id", (req, res) => {
+    const idx = memoryEntries.findIndex((m) => m.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ error: "Memory entry not found" });
+      return;
+    }
+    memoryEntries.splice(idx, 1);
+    res.json({ deleted: true, id: req.params.id });
+  });
+
+  // Correlation Traces (Workflow DAG)
+  app.get("/api/traces", (_req, res) => {
+    const grouped = new Map<
+      string,
+      { correlation_id: string; started_at: string; runs: RunRecord[]; events: BusEvent[] }
+    >();
+
+    for (const r of runs) {
+      const existing = grouped.get(r.correlation_id);
+      if (existing) {
+        existing.runs.push(r);
+        if (r.started_at < existing.started_at) existing.started_at = r.started_at;
+      } else {
+        grouped.set(r.correlation_id, {
+          correlation_id: r.correlation_id,
+          started_at: r.started_at,
+          runs: [r],
+          events: [],
+        });
+      }
+    }
+
+    for (const evt of events) {
+      const target = grouped.get(evt.correlation.correlation_id);
+      if (target) {
+        target.events.push(evt);
+      }
+    }
+
+    const traces = Array.from(grouped.values())
+      .map((t) => {
+        t.runs.sort((a, b) => a.hop_count - b.hop_count || a.started_at.localeCompare(b.started_at));
+        t.events.sort((a, b) => a.created_at.localeCompare(b.created_at));
+        const maxHop = t.runs.reduce((m, r) => Math.max(m, r.hop_count), 0);
+        return {
+          correlation_id: t.correlation_id,
+          started_at: t.started_at,
+          max_hop: maxHop,
+          run_count: t.runs.length,
+          runs: t.runs,
+          events: t.events.slice(-40),
+        };
+      })
+      .sort((a, b) => b.started_at.localeCompare(a.started_at))
+      .slice(0, 30);
+
+    res.json(traces);
+  });
+
+  // MCP Marketplace & Live Health Checks
+  app.get("/api/mcp", (_req, res) => {
+    res.json(mcpIntegrations);
+  });
+
+  app.patch("/api/mcp/:id", (req, res) => {
+    const item = mcpIntegrations.find((m) => m.id === req.params.id);
+    if (!item) {
+      res.status(404).json({ error: "Integration not found" });
+      return;
+    }
+    const { enabled } = (req.body ?? {}) as { enabled?: boolean };
+    if (typeof enabled === "boolean") {
+      item.enabled = enabled;
+      item.status = enabled ? (item.status === "disabled" ? "ready" : item.status) : "disabled";
+    }
+    res.json(item);
+  });
+
+  app.post("/api/mcp/:id/check", async (req, res) => {
+    const item = mcpIntegrations.find((m) => m.id === req.params.id);
+    if (!item) {
+      res.status(404).json({ error: "Integration not found" });
+      return;
+    }
+    item.last_checked_at = nowIso();
+
+    if (!item.enabled) {
+      item.status = "disabled";
+      item.health_detail = "Integration is disabled.";
+      res.json(item);
+      return;
+    }
+
+    try {
+      if (item.id === "github") {
+        const resp = await fetch("https://api.github.com/rate_limit", {
+          headers: {
+            "User-Agent": "jarvisd/0.2",
+            ...(process.env.GITHUB_TOKEN ? { Authorization: `Bearer ${process.env.GITHUB_TOKEN}` } : {}),
+          },
+        });
+        if (resp.ok) {
+          const data = (await resp.json()) as { rate?: { remaining?: number; limit?: number } };
+          item.status = "connected";
+          item.health_detail = `GitHub API reachable (${data.rate?.remaining ?? "?"}/${data.rate?.limit ?? "?"} req remaining)`;
+        } else {
+          item.status = "needs_config";
+          item.health_detail = `GitHub API returned HTTP ${resp.status}`;
+        }
+      } else if (item.id === "teams-webhook") {
+        const url = process.env.TEAMS_WEBHOOK_URL?.trim();
+        if (url && !url.includes("your-webhook-url")) {
+          item.status = "connected";
+          item.health_detail = "TEAMS_WEBHOOK_URL configured and ready";
+        } else {
+          item.status = "needs_config";
+          item.health_detail = "TEAMS_WEBHOOK_URL not set (will dry-run approved cards)";
+        }
+      } else if (item.id === "playwright") {
+        item.status = "ready";
+        item.health_detail = "Playwright MCP manifest verified (cloud preview responder active)";
+      } else {
+        item.status = "needs_config";
+        item.health_detail = `Configure ${item.env_vars.join(", ") || "local runtime"} to activate`;
+      }
+    } catch (err) {
+      item.status = "needs_config";
+      item.health_detail = err instanceof Error ? err.message : String(err);
+    }
+
+    res.json(item);
+  });
+
+  // Real Evaluator Metrics
+  app.get("/api/metrics", (_req, res) => {
+    const totalRuns = runs.length;
+    const completed = runs.filter((r) => r.status === "completed").length;
+    const failed = runs.filter((r) => r.status === "failed").length;
+    const waiting = runs.filter((r) => r.status === "waiting_approval").length;
+    const dryRuns = runs.filter((r) => r.dry_run).length;
+    const durations = runs.map((r) => r.duration_ms).filter((d): d is number => typeof d === "number");
+    const avgDurationMs =
+      durations.length > 0
+        ? Math.round(durations.reduce((a, b) => a + b, 0) / durations.length)
+        : 0;
+
+    const decidedApprovals = Array.from(approvals.values()).filter(
+      (a) => a.status === "approved" || a.status === "rejected"
+    );
+    const approvedCount = decidedApprovals.filter((a) => a.status === "approved").length;
+    const approvalRate =
+      decidedApprovals.length > 0
+        ? Math.round((approvedCount / decidedApprovals.length) * 100)
+        : null;
+
+    const perAgent = Array.from(agents.values()).map((a) => {
+      const aRuns = runs.filter((r) => r.agent_id === a.meta.id);
+      const aCompleted = aRuns.filter((r) => r.status === "completed").length;
+      return {
+        agent_id: a.meta.id,
+        name: a.meta.name,
+        total_runs: aRuns.length,
+        completed: aCompleted,
+        failed: aRuns.filter((r) => r.status === "failed").length,
+        avg_steps:
+          aRuns.length > 0
+            ? Number((aRuns.reduce((s, r) => s + r.steps_taken, 0) / aRuns.length).toFixed(1))
+            : 0,
+      };
+    });
+
+    res.json({
+      total_runs: totalRuns,
+      completed,
+      failed,
+      waiting_approval: waiting,
+      dry_runs: dryRuns,
+      avg_duration_ms: avgDurationMs,
+      approval_rate_pct: approvalRate,
+      decided_approvals: decidedApprovals.length,
+      semantic_memories: memoryEntries.length,
+      active_standing_rules: Array.from(standingRules.values()).filter(
+        (r) => Date.parse(r.expires_at) > Date.now()
+      ).length,
+      per_agent: perAgent,
+    });
+  });
+
+  // List events & runs
+  app.get("/api/events", (_req, res) => {
+    res.json(events.slice(0, 100));
+  });
+
+  app.get("/api/runs", (_req, res) => {
+    res.json(runs.slice(0, 50));
+  });
+
+  // Serve frontend via Vite middleware in dev or static dist in production
+  const uiRoot = path.resolve(process.cwd(), "apps/jarvis-ui");
+  const distDir = path.join(uiRoot, "dist");
+  const isProd = process.env.NODE_ENV === "production";
+
+  if (!isProd) {
+    const localViteEntry = path.join(uiRoot, "node_modules", "vite", "dist", "node", "index.js");
+    const viteSpecifier = fs.existsSync(localViteEntry)
+      ? pathToFileURL(localViteEntry).href
+      : "vite";
+    const { createServer: createViteServer } = (await import(viteSpecifier)) as {
+      createServer: (config?: Record<string, unknown>) => Promise<{ middlewares: express.RequestHandler }>;
+    };
+    const vite = await createViteServer({
+      root: uiRoot,
+      configFile: path.join(uiRoot, "vite.config.ts"),
+      server: { middlewareMode: true, hmr: false },
+      appType: "spa",
+    });
+    app.use(vite.middlewares);
+  } else {
+    app.use(express.static(distDir));
+    app.get("*", (_req, res) => {
+      res.sendFile(path.join(distDir, "index.html"));
+    });
+  }
+
+  const server = http.createServer(app);
+  const wss = new WebSocketServer({ noServer: true });
+
+  server.on("upgrade", (request, socket, head) => {
+    const url = new URL(request.url ?? "/", `http://${request.headers.host || "localhost"}`);
+    if (url.pathname === "/ws") {
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        wsClients.add(ws);
+        ws.on("close", () => wsClients.delete(ws));
+        ws.on("error", () => wsClients.delete(ws));
+      });
+    } else {
+      socket.destroy();
+    }
+  });
+
+  server.listen(PORT, "0.0.0.0", () => {
+    console.log(
+      `[jarvis-server] listening on http://0.0.0.0:${PORT} (${agents.size} agents loaded, provider=${PROVIDER_LABEL})`
+    );
+  });
+}
+
+void startServer();

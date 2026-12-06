@@ -1,14 +1,38 @@
 import type {
+  AgentRawResponse,
   AgentSummary,
   ApprovalRecord,
   BusEvent,
+  CorrelationTrace,
+  EvaluatorMetrics,
   HealthResponse,
+  McpIntegration,
+  MemoryRecord,
+  MemorySearchMatch,
   MessageRecord,
   RunRecord,
+  StandingRule,
   ThreadRecord,
 } from "../types/jarvis";
 
-const DEFAULT_BASE = "http://127.0.0.1:4789";
+function resolveDefaultBase(): string {
+  if (typeof window !== "undefined") {
+    const isTauri = "__TAURI_INTERNALS__" in window || "__TAURI__" in window;
+    if (!isTauri) {
+      return window.location.origin;
+    }
+  }
+  return "http://127.0.0.1:4789";
+}
+
+const DEFAULT_BASE = resolveDefaultBase();
+
+export interface ApprovalDecisionPayload {
+  approved: boolean;
+  note?: string;
+  edited_args?: Record<string, unknown>;
+  grant_rule?: { scope: "once" | "agent_tool"; ttl_hours?: number };
+}
 
 export class JarvisClient {
   constructor(private readonly baseUrl: string = DEFAULT_BASE) {}
@@ -33,10 +57,46 @@ export class JarvisClient {
     return this.request("/api/agents");
   }
 
-  triggerAgent(agentId: string, prompt?: string, threadId?: string): Promise<RunRecord> {
+  getAgentRaw(agentId: string): Promise<AgentRawResponse> {
+    return this.request(`/api/agents/${encodeURIComponent(agentId)}/raw`);
+  }
+
+  generateAgent(description: string): Promise<AgentRawResponse> {
+    return this.request("/api/agents/generate", {
+      method: "POST",
+      body: JSON.stringify({ description }),
+    });
+  }
+
+  saveAgent(agentId: string, raw: string): Promise<{ saved: boolean; id: string; agent: AgentSummary | null }> {
+    return this.request(`/api/agents/${encodeURIComponent(agentId)}`, {
+      method: "PUT",
+      body: JSON.stringify({ raw }),
+    });
+  }
+
+  deleteAgent(agentId: string): Promise<{ deleted: boolean; id: string }> {
+    return this.request(`/api/agents/${encodeURIComponent(agentId)}`, {
+      method: "DELETE",
+    });
+  }
+
+  triggerAgent(
+    agentId: string,
+    prompt?: string,
+    threadId?: string,
+    dryRun = false
+  ): Promise<RunRecord> {
     return this.request(`/api/agents/${encodeURIComponent(agentId)}/trigger`, {
       method: "POST",
-      body: JSON.stringify({ prompt, thread_id: threadId }),
+      body: JSON.stringify({ prompt, thread_id: threadId, dry_run: dryRun }),
+    });
+  }
+
+  replayRun(runId: string, dryRun = true): Promise<RunRecord> {
+    return this.request(`/api/runs/${encodeURIComponent(runId)}/replay`, {
+      method: "POST",
+      body: JSON.stringify({ dry_run: dryRun }),
     });
   }
 
@@ -48,10 +108,10 @@ export class JarvisClient {
     return this.request(`/api/threads/${encodeURIComponent(threadId)}/messages`);
   }
 
-  postMessage(threadId: string, content: string): Promise<RunRecord> {
+  postMessage(threadId: string, content: string, dryRun = false): Promise<RunRecord> {
     return this.request(`/api/threads/${encodeURIComponent(threadId)}/messages`, {
       method: "POST",
-      body: JSON.stringify({ content }),
+      body: JSON.stringify({ content, dry_run: dryRun }),
     });
   }
 
@@ -61,13 +121,75 @@ export class JarvisClient {
 
   decideApproval(
     approvalId: string,
-    approved: boolean,
-    note?: string
+    payload: ApprovalDecisionPayload
   ): Promise<ApprovalRecord> {
     return this.request(`/api/approvals/${encodeURIComponent(approvalId)}/decide`, {
       method: "POST",
-      body: JSON.stringify({ approved, note }),
+      body: JSON.stringify(payload),
     });
+  }
+
+  listStandingRules(): Promise<StandingRule[]> {
+    return this.request("/api/rules");
+  }
+
+  revokeStandingRule(ruleId: string): Promise<{ deleted: boolean; id: string }> {
+    return this.request(`/api/rules/${encodeURIComponent(ruleId)}`, {
+      method: "DELETE",
+    });
+  }
+
+  listTraces(): Promise<CorrelationTrace[]> {
+    return this.request("/api/traces");
+  }
+
+  listMemory(): Promise<MemoryRecord[]> {
+    return this.request("/api/memory");
+  }
+
+  saveMemory(scope: string, key: string, value: string): Promise<MemoryRecord> {
+    return this.request("/api/memory", {
+      method: "POST",
+      body: JSON.stringify({ scope, key, value }),
+    });
+  }
+
+  searchMemory(
+    query: string,
+    scope?: string,
+    limit = 8
+  ): Promise<{ query: string; model: string; results: MemorySearchMatch[] }> {
+    return this.request("/api/memory/search", {
+      method: "POST",
+      body: JSON.stringify({ query, scope, limit }),
+    });
+  }
+
+  deleteMemory(id: string): Promise<{ deleted: boolean; id: string }> {
+    return this.request(`/api/memory/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+  }
+
+  listMcpIntegrations(): Promise<McpIntegration[]> {
+    return this.request("/api/mcp");
+  }
+
+  toggleMcpIntegration(id: string, enabled: boolean): Promise<McpIntegration> {
+    return this.request(`/api/mcp/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ enabled }),
+    });
+  }
+
+  checkMcpIntegration(id: string): Promise<McpIntegration> {
+    return this.request(`/api/mcp/${encodeURIComponent(id)}/check`, {
+      method: "POST",
+    });
+  }
+
+  getMetrics(): Promise<EvaluatorMetrics> {
+    return this.request("/api/metrics");
   }
 
   listEvents(): Promise<BusEvent[]> {

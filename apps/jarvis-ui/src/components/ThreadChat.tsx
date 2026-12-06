@@ -5,7 +5,8 @@ interface ThreadChatProps {
   thread: ThreadRecord | null;
   messages: MessageRecord[];
   sending: boolean;
-  onSendMessage: (content: string) => Promise<void>;
+  onSendMessage: (content: string, dryRun?: boolean) => Promise<void>;
+  onTriggerAgent: (agentId: string, dryRun?: boolean) => Promise<void>;
 }
 
 export const ThreadChat: React.FC<ThreadChatProps> = ({
@@ -13,33 +14,54 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
   messages,
   sending,
   onSendMessage,
+  onTriggerAgent,
 }) => {
   const [draft, setDraft] = useState("");
+  const [dryRunMode, setDryRunMode] = useState(false);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const text = draft.trim();
     if (!text || sending) return;
     setDraft("");
-    await onSendMessage(text);
+    await onSendMessage(text, dryRunMode);
   };
 
   if (!thread) {
     return (
-      <main className="chat-pane empty-center">
+      <div className="chat-pane-inner empty-center">
         <p>Select an agent on the left to inspect its thread or trigger a run.</p>
-      </main>
+      </div>
     );
   }
 
   return (
-    <main className="chat-pane">
+    <div className="chat-pane-inner">
       <header className="chat-header">
         <div>
           <h2>{thread.title}</h2>
-          <span className="muted">Agent: {thread.agent_id}</span>
+          <span className="muted">
+            Agent: {thread.agent_id} · {thread.status}
+          </span>
         </div>
-        <span className="badge">{thread.status}</span>
+        <div className="inline-actions">
+          <button
+            type="button"
+            className="btn-ghost"
+            disabled={sending}
+            onClick={() => onTriggerAgent(thread.agent_id, true)}
+          >
+            Dry Run
+          </button>
+          <button
+            type="button"
+            className="btn-primary"
+            disabled={sending}
+            onClick={() => onTriggerAgent(thread.agent_id, false)}
+          >
+            {sending ? "Running..." : "Run Agent"}
+          </button>
+        </div>
       </header>
 
       <div className="message-list">
@@ -54,15 +76,23 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
         ))}
         {messages.length === 0 && (
           <div className="empty-hint">
-            No messages yet. Click <strong>Run</strong> in the sidebar or send an instruction below.
+            No messages yet. Click <strong>Run Agent</strong>, try <strong>Dry Run</strong>, or send an instruction below.
           </div>
         )}
       </div>
 
       <form className="chat-input-row" onSubmit={handleSubmit}>
+        <label className="dry-run-toggle" title="Simulate mutating tools without side effects">
+          <input
+            type="checkbox"
+            checked={dryRunMode}
+            onChange={(e) => setDryRunMode(e.target.checked)}
+          />
+          <span>Dry run</span>
+        </label>
         <input
           type="text"
-          placeholder="Reply to agent, approve next steps, or issue an instruction..."
+          placeholder="Reply to agent, confirm an action, or issue an instruction..."
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
           disabled={sending}
@@ -71,6 +101,6 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
           {sending ? "Running..." : "Send"}
         </button>
       </form>
-    </main>
+    </div>
   );
 };
