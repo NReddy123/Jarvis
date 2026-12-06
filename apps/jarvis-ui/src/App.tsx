@@ -16,6 +16,7 @@ import type {
   BusEvent,
   CorrelationTrace,
   EvaluatorMetrics,
+  ImageAttachment,
   McpIntegration,
   MemoryRecord,
   MessageRecord,
@@ -231,10 +232,15 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleSendMessage = async (threadId: string, content: string, dryRun = false) => {
+  const handleSendMessage = async (
+    threadId: string,
+    content: string,
+    dryRun = false,
+    attachments?: ImageAttachment[]
+  ) => {
     setSending(true);
     try {
-      await jarvisClient.postMessage(threadId, content, dryRun);
+      await jarvisClient.postMessage(threadId, content, dryRun, attachments);
       await refreshAll();
       await refreshMessages(selectedThreadId, false);
       if (splitMode && secondaryThreadId) {

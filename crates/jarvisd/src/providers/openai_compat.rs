@@ -56,9 +56,25 @@ impl ModelProvider for OpenAiCompatProvider {
         let wire_messages: Vec<Value> = messages
             .iter()
             .map(|m| {
+                let content_val = if m.images.is_empty() {
+                    json!(m.content)
+                } else {
+                    let mut parts = vec![json!({
+                        "type": "text",
+                        "text": m.content,
+                    })];
+                    for img_url in &m.images {
+                        parts.push(json!({
+                            "type": "image_url",
+                            "image_url": { "url": img_url },
+                        }));
+                    }
+                    json!(parts)
+                };
+
                 let mut obj = json!({
                     "role": m.role,
-                    "content": m.content,
+                    "content": content_val,
                 });
                 if let Some(id) = &m.tool_call_id {
                     obj["tool_call_id"] = json!(id);

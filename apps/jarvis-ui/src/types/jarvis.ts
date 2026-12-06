@@ -41,6 +41,14 @@ export interface ThreadRecord {
   updated_at: string;
 }
 
+export interface ImageAttachment {
+  id: string;
+  mime_type: string;
+  data_url: string;
+  label?: string;
+  source?: "user_upload" | "playwright_screenshot";
+}
+
 export interface MessageRecord {
   id: string;
   thread_id: string;
@@ -48,6 +56,7 @@ export interface MessageRecord {
   content: string;
   tool_name?: string | null;
   tool_args?: unknown;
+  attachments?: ImageAttachment[];
   created_at: string;
 }
 

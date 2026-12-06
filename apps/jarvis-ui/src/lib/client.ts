@@ -6,6 +6,7 @@ import type {
   CorrelationTrace,
   EvaluatorMetrics,
   HealthResponse,
+  ImageAttachment,
   McpIntegration,
   MemoryRecord,
   MemorySearchMatch,
@@ -85,11 +86,12 @@ export class JarvisClient {
     agentId: string,
     prompt?: string,
     threadId?: string,
-    dryRun = false
+    dryRun = false,
+    attachments?: ImageAttachment[]
   ): Promise<RunRecord> {
     return this.request(`/api/agents/${encodeURIComponent(agentId)}/trigger`, {
       method: "POST",
-      body: JSON.stringify({ prompt, thread_id: threadId, dry_run: dryRun }),
+      body: JSON.stringify({ prompt, thread_id: threadId, dry_run: dryRun, attachments }),
     });
   }
 
@@ -108,10 +110,15 @@ export class JarvisClient {
     return this.request(`/api/threads/${encodeURIComponent(threadId)}/messages`);
   }
 
-  postMessage(threadId: string, content: string, dryRun = false): Promise<RunRecord> {
+  postMessage(
+    threadId: string,
+    content: string,
+    dryRun = false,
+    attachments?: ImageAttachment[]
+  ): Promise<RunRecord> {
     return this.request(`/api/threads/${encodeURIComponent(threadId)}/messages`, {
       method: "POST",
-      body: JSON.stringify({ content, dry_run: dryRun }),
+      body: JSON.stringify({ content, dry_run: dryRun, attachments }),
     });
   }
 

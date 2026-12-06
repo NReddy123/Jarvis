@@ -535,13 +535,14 @@ impl AgentRuntime {
         };
 
         let system_prompt = format!(
-            "You are `{}` ({}), an autonomous agent running inside the Jarvis personal harness.\n\n## Runbook\n{}{}",
+            "You are `{}` ({}), an autonomous agent running inside the Jarvis personal harness.\nYou support multimodal Vision: whenever a screenshot is attached or captured via `playwright_screenshot`, inspect all visible fields, warnings, and blank inputs, ask targeted clarifying questions before acting, and never claim a form was submitted unless the tool explicitly reports success.\n\n## Runbook\n{}{}",
             agent.meta.name, agent.meta.id, agent.instructions, memory_block
         );
 
         let mut msgs = vec![ChatMessage {
             role: "system".to_string(),
             content: system_prompt,
+            images: Vec::new(),
             tool_call_id: None,
             name: None,
         }];
@@ -552,14 +553,16 @@ impl AgentRuntime {
                 // Present persisted tool outputs cleanly as user/context records for cross-provider compatibility
                 _ => "user".to_string(),
             };
+            let (cleaned_content, images) = extract_embedded_images(&record.content);
             let content = if let Some(t) = record.tool_name {
-                format!("[Tool output: {t}]\n{}", record.content)
+                format!("[Tool output: {t}]\n{cleaned_content}")
             } else {
-                record.content
+                cleaned_content
             };
             msgs.push(ChatMessage {
                 role,
                 content,
+                images,
                 tool_call_id: None,
                 name: None,
             });
@@ -567,4 +570,28 @@ impl AgentRuntime {
 
         Ok(msgs)
     }
+}
+
+/// Extract `data:image/...;base64,...` strings from persisted message or JSON tool payloads
+/// so multimodal vision models receive them as native `image_url` parts without bloating text tokens.
+fn extract_embedded_images(raw: &str) -> (String, Vec<String>) {
+    let mut images = Vec::new();
+    if let Ok(mut parsed) = serde_json::from_str::<Value>(raw) {
+        if let Some(url) = parsed
+            .get("screenshot_data_url")
+            .and_then(|v| v.as_str())
+            .filter(|s| s.starts_with("data:image/"))
+        {
+            images.push(url.to_string());
+            if let Some(obj) = parsed.as_object_mut() {
+                obj.insert(
+                    "screenshot_data_url".to_string(),
+                    json!("[attached as multimodal image]"),
+                );
+            }
+            let cleaned = serde_json::to_string_pretty(&parsed).unwrap_or_else(|_| raw.to_string());
+            return (cleaned, images);
+        }
+    }
+    (raw.to_string(), images)
 }

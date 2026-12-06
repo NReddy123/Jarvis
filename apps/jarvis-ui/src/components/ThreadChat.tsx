@@ -1,6 +1,11 @@
 import React, { useEffect, useRef, useState } from "react";
 import type { ApprovalDecisionPayload } from "../lib/client";
-import type { ApprovalRecord, MessageRecord, ThreadRecord } from "../types/jarvis";
+import type {
+  ApprovalRecord,
+  ImageAttachment,
+  MessageRecord,
+  ThreadRecord,
+} from "../types/jarvis";
 import { ApprovalCard } from "./ApprovalCard";
 import { MarkdownBody } from "./MarkdownBody";
 import { ToolStepCard } from "./ToolStepCard";
@@ -10,7 +15,12 @@ interface ThreadChatProps {
   messages: MessageRecord[];
   pendingApprovals: ApprovalRecord[];
   sending: boolean;
-  onSendMessage: (threadId: string, content: string, dryRun?: boolean) => Promise<void>;
+  onSendMessage: (
+    threadId: string,
+    content: string,
+    dryRun?: boolean,
+    attachments?: ImageAttachment[]
+  ) => Promise<void>;
   onTriggerAgent: (agentId: string, dryRun?: boolean) => Promise<void>;
   onDecideApproval: (approvalId: string, payload: ApprovalDecisionPayload) => Promise<void>;
   splitMode?: boolean;
@@ -19,6 +29,44 @@ interface ThreadChatProps {
   onChangeThread?: (threadId: string) => void;
   onToggleSplit?: () => void;
   onCloseSplit?: () => void;
+}
+
+const MAX_ATTACHMENTS = 4;
+const MAX_FILE_BYTES = 8 * 1024 * 1024;
+const SUPPORTED_IMAGE_TYPES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+]);
+
+function readFileAsAttachment(file: File): Promise<ImageAttachment | null> {
+  return new Promise((resolve) => {
+    if (!SUPPORTED_IMAGE_TYPES.has(file.type) || file.size > MAX_FILE_BYTES) {
+      resolve(null);
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = typeof reader.result === "string" ? reader.result : "";
+      if (!dataUrl.startsWith("data:image/")) {
+        resolve(null);
+        return;
+      }
+      resolve({
+        id:
+          typeof crypto !== "undefined" && "randomUUID" in crypto
+            ? crypto.randomUUID()
+            : `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+        mime_type: file.type,
+        data_url: dataUrl,
+        label: file.name || "Pasted screenshot",
+        source: "user_upload",
+      });
+    };
+    reader.onerror = () => resolve(null);
+    reader.readAsDataURL(file);
+  });
 }
 
 export const ThreadChat: React.FC<ThreadChatProps> = ({
@@ -38,19 +86,108 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
 }) => {
   const [draft, setDraft] = useState("");
   const [dryRunMode, setDryRunMode] = useState(false);
+  const [pendingImages, setPendingImages] = useState<ImageAttachment[]>([]);
+  const [attachmentError, setAttachmentError] = useState<string | null>(null);
+  const [isDragging, setIsDragging] = useState(false);
+  const [lightboxImage, setLightboxImage] = useState<ImageAttachment | null>(null);
+
   const bottomRef = useRef<HTMLDivElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages.length, pendingApprovals.length]);
 
+  useEffect(() => {
+    if (!lightboxImage) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setLightboxImage(null);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [lightboxImage]);
+
+  const addImageFiles = async (files: FileList | File[]) => {
+    setAttachmentError(null);
+    const list = Array.from(files);
+    const imageFiles = list.filter((f) => f.type.startsWith("image/"));
+    if (imageFiles.length === 0) return;
+
+    const results = await Promise.all(imageFiles.map(readFileAsAttachment));
+    const accepted = results.filter((a): a is ImageAttachment => a !== null);
+
+    if (accepted.length < imageFiles.length) {
+      setAttachmentError("Only PNG, JPEG, WEBP, or GIF images under 8 MB are supported.");
+    }
+
+    if (accepted.length > 0) {
+      setPendingImages((prev) => [...prev, ...accepted].slice(0, MAX_ATTACHMENTS));
+    }
+  };
+
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (e.target.files && e.target.files.length > 0) {
+      await addImageFiles(e.target.files);
+      e.target.value = "";
+    }
+  };
+
+  const handlePaste = async (e: React.ClipboardEvent<HTMLInputElement>) => {
+    const items = Array.from(e.clipboardData?.items ?? []);
+    const files: File[] = [];
+    for (const item of items) {
+      if (item.type.startsWith("image/")) {
+        const f = item.getAsFile();
+        if (f) files.push(f);
+      }
+    }
+    if (files.length > 0) {
+      e.preventDefault();
+      await addImageFiles(files);
+    }
+  };
+
+  const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    if (Array.from(e.dataTransfer.types).includes("Files")) {
+      e.preventDefault();
+      setIsDragging(true);
+    }
+  };
+
+  const handleDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    if (e.currentTarget === e.target) {
+      setIsDragging(false);
+    }
+  };
+
+  const handleDrop = async (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setIsDragging(false);
+    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      await addImageFiles(e.dataTransfer.files);
+    }
+  };
+
+  const removePendingImage = (id: string) => {
+    setPendingImages((prev) => prev.filter((img) => img.id !== id));
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!thread) return;
+    if (!thread || sending) return;
     const text = draft.trim();
-    if (!text || sending) return;
+    if (!text && pendingImages.length === 0) return;
+
+    const outgoingImages = pendingImages;
     setDraft("");
-    await onSendMessage(thread.id, text, dryRunMode);
+    setPendingImages([]);
+    setAttachmentError(null);
+    await onSendMessage(
+      thread.id,
+      text || "Please inspect this screenshot.",
+      dryRunMode,
+      outgoingImages.length > 0 ? outgoingImages : undefined
+    );
   };
 
   if (!thread) {
@@ -62,7 +199,14 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
   }
 
   return (
-    <div className={`chat-pane-inner ${isSecondaryPane ? "secondary-pane" : ""}`}>
+    <div
+      className={`chat-pane-inner ${isSecondaryPane ? "secondary-pane" : ""} ${
+        isDragging ? "chat-drop-active" : ""
+      }`}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
       <header className="chat-header">
         <div className="chat-header-title">
           {isSecondaryPane && allThreads.length > 0 && onChangeThread ? (
@@ -82,7 +226,7 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
             <h2>{thread.title}</h2>
           )}
           <span className="muted">
-            {thread.agent_id} · {messages.length} items
+            {thread.agent_id} · {messages.length} items · Vision ready
             {pendingApprovals.length > 0
               ? ` · ${pendingApprovals.length} pending approval`
               : ""}
@@ -101,11 +245,7 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
             </button>
           )}
           {isSecondaryPane && onCloseSplit && (
-            <button
-              type="button"
-              className="btn-ghost btn-xs"
-              onClick={onCloseSplit}
-            >
+            <button type="button" className="btn-ghost btn-xs" onClick={onCloseSplit}>
               Close
             </button>
           )}
@@ -128,10 +268,22 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
         </div>
       </header>
 
+      {isDragging && (
+        <div className="drop-overlay-banner">
+          Drop screenshot here to inspect with Gemini Vision
+        </div>
+      )}
+
       <div className="message-list">
         {messages.map((m) => {
           if (m.role === "tool") {
-            return <ToolStepCard key={m.id} message={m} />;
+            return (
+              <ToolStepCard
+                key={m.id}
+                message={m}
+                onPreviewImage={setLightboxImage}
+              />
+            );
           }
           return (
             <div key={m.id} className={`msg msg-${m.role}`}>
@@ -139,6 +291,28 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
                 <strong>{m.role === "user" ? "You" : thread.title}</strong>
                 <span>{new Date(m.created_at).toLocaleTimeString()}</span>
               </div>
+              {m.attachments && m.attachments.length > 0 && (
+                <div className="msg-attachments">
+                  {m.attachments.map((att) => (
+                    <button
+                      key={att.id}
+                      type="button"
+                      className="attachment-thumb-btn"
+                      title="Click to zoom screenshot"
+                      onClick={() => setLightboxImage(att)}
+                    >
+                      <img
+                        src={att.data_url}
+                        alt={att.label || "Attached screenshot"}
+                        className="attachment-thumb-img"
+                      />
+                      {att.label && (
+                        <span className="attachment-thumb-caption">{att.label}</span>
+                      )}
+                    </button>
+                  ))}
+                </div>
+              )}
               {m.role === "assistant" ? (
                 <MarkdownBody content={m.content} />
               ) : (
@@ -159,33 +333,124 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
 
         {messages.length === 0 && pendingApprovals.length === 0 && (
           <div className="empty-state-box">
-            No activity in this session yet. Click <strong>Run</strong>, try{" "}
-            <strong>Dry Run</strong>, or type an instruction below.
+            No activity in this session yet. Click <strong>Run</strong>, paste or attach a
+            screenshot for visual inspection, or type an instruction below.
           </div>
         )}
         <div ref={bottomRef} />
       </div>
 
-      <form className="chat-input-row" onSubmit={handleSubmit}>
-        <label className="dry-run-toggle" title="Simulate mutating tools without side effects">
+      <form className="chat-composer" onSubmit={handleSubmit}>
+        {(pendingImages.length > 0 || attachmentError) && (
+          <div className="pending-attachments-bar">
+            {pendingImages.map((img) => (
+              <div key={img.id} className="pending-attachment-chip">
+                <img
+                  src={img.data_url}
+                  alt={img.label || "Pending screenshot"}
+                  onClick={() => setLightboxImage(img)}
+                />
+                <span className="pending-attachment-label">{img.label || "Screenshot"}</span>
+                <button
+                  type="button"
+                  className="pending-attachment-remove"
+                  aria-label="Remove attached image"
+                  onClick={() => removePendingImage(img.id)}
+                >
+                  ×
+                </button>
+              </div>
+            ))}
+            {attachmentError && <span className="attachment-error">{attachmentError}</span>}
+          </div>
+        )}
+
+        <div className="chat-input-row">
           <input
-            type="checkbox"
-            checked={dryRunMode}
-            onChange={(e) => setDryRunMode(e.target.checked)}
+            ref={fileInputRef}
+            type="file"
+            accept="image/png,image/jpeg,image/webp,image/gif"
+            multiple
+            className="sr-only-input"
+            onChange={handleFileChange}
           />
-          <span>Dry run</span>
-        </label>
-        <input
-          type="text"
-          placeholder={`Message ${thread.title}...`}
-          value={draft}
-          onChange={(e) => setDraft(e.target.value)}
-          disabled={sending}
-        />
-        <button type="submit" className="btn-primary" disabled={sending || !draft.trim()}>
-          {sending ? "Running..." : "Send"}
-        </button>
+          <button
+            type="button"
+            className="attach-btn"
+            title="Attach screenshot or image (or paste with Ctrl/Cmd+V)"
+            aria-label="Attach screenshot or image"
+            disabled={sending || pendingImages.length >= MAX_ATTACHMENTS}
+            onClick={() => fileInputRef.current?.click()}
+          >
+            <svg
+              width="17"
+              height="17"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
+              <circle cx="8.5" cy="8.5" r="1.5" />
+              <polyline points="21 15 16 10 5 21" />
+            </svg>
+          </button>
+
+          <label className="dry-run-toggle" title="Simulate mutating tools without side effects">
+            <input
+              type="checkbox"
+              checked={dryRunMode}
+              onChange={(e) => setDryRunMode(e.target.checked)}
+            />
+            <span>Dry run</span>
+          </label>
+          <input
+            type="text"
+            placeholder={`Message ${thread.title} or paste screenshot (Ctrl+V)...`}
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            onPaste={handlePaste}
+            disabled={sending}
+          />
+          <button
+            type="submit"
+            className="btn-primary"
+            disabled={sending || (!draft.trim() && pendingImages.length === 0)}
+          >
+            {sending ? "Running..." : "Send"}
+          </button>
+        </div>
       </form>
+
+      {lightboxImage && (
+        <div
+          className="lightbox-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Screenshot preview"
+          onClick={() => setLightboxImage(null)}
+        >
+          <div className="lightbox-content" onClick={(e) => e.stopPropagation()}>
+            <div className="lightbox-header">
+              <span>{lightboxImage.label || "Screenshot"}</span>
+              <button
+                type="button"
+                className="btn-ghost btn-xs"
+                onClick={() => setLightboxImage(null)}
+              >
+                Close (Esc)
+              </button>
+            </div>
+            <img
+              src={lightboxImage.data_url}
+              alt={lightboxImage.label || "Full screenshot"}
+              className="lightbox-img"
+            />
+          </div>
+        </div>
+      )}
     </div>
   );
 };

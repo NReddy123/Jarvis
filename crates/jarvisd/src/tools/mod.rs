@@ -31,6 +31,7 @@ impl ToolRegistry {
             "github_list_recent_prs"
             | "memory_read"
             | "playwright_check_page"
+            | "playwright_screenshot"
             | "mcp_call_readonly" => TrustTier::AutoRun,
             // Isolated Docker compute runs with notification
             "docker_run_python" | "memory_write" | "publish_bus_event" => TrustTier::Notify,
@@ -55,6 +56,18 @@ impl ToolRegistry {
                     "properties": {
                         "url": { "type": "string", "description": "Target URL to inspect" },
                         "selector": { "type": "string", "description": "Optional CSS selector to read text from" }
+                    }
+                }),
+            },
+            ToolSpec {
+                name: "playwright_screenshot".to_string(),
+                description: "Navigate to a URL via Playwright MCP and capture a full-page screenshot plus accessibility snapshot for multimodal visual inspection.".to_string(),
+                parameters: json!({
+                    "type": "object",
+                    "required": ["url"],
+                    "properties": {
+                        "url": { "type": "string", "description": "Target URL to navigate and screenshot" },
+                        "full_page": { "type": "boolean", "default": true }
                     }
                 }),
             },
@@ -159,6 +172,61 @@ impl ToolRegistry {
                     json!({ "url": url }),
                 )
                 .await
+            }
+            "playwright_screenshot" => {
+                let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                let full_page = args
+                    .get("full_page")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let steps = mcp_client::invoke_mcp_sequence(
+                    &self.cfg,
+                    "playwright",
+                    &[
+                        ("browser_navigate", json!({ "url": url })),
+                        ("browser_snapshot", json!({})),
+                        ("browser_take_screenshot", json!({ "fullPage": full_page })),
+                    ],
+                )
+                .await?;
+
+                let mut screenshot_data_url: Option<String> = None;
+                let mut text_blocks: Vec<String> = Vec::new();
+                for step in &steps {
+                    if step.get("waiting_for_auth").and_then(|v| v.as_bool()) == Some(true) {
+                        return Ok(step.clone());
+                    }
+                    if let Some(arr) = step.get("content").and_then(|v| v.as_array()) {
+                        for block in arr {
+                            match block.get("type").and_then(|v| v.as_str()) {
+                                Some("image") => {
+                                    if let Some(b64) = block.get("data").and_then(|v| v.as_str()) {
+                                        let mime = block
+                                            .get("mimeType")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("image/png");
+                                        screenshot_data_url =
+                                            Some(format!("data:{mime};base64,{b64}"));
+                                    }
+                                }
+                                Some("text") => {
+                                    if let Some(txt) = block.get("text").and_then(|v| v.as_str()) {
+                                        text_blocks.push(txt.to_string());
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+
+                Ok(json!({
+                    "captured": screenshot_data_url.is_some(),
+                    "browser_mcp_connected": true,
+                    "url": url,
+                    "snapshot_excerpt": text_blocks.join("\n").chars().take(3500).collect::<String>(),
+                    "screenshot_data_url": screenshot_data_url,
+                }))
             }
             "playwright_submit_form" => {
                 mcp_client::invoke_mcp_tool(

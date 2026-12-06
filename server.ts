@@ -1,9 +1,11 @@
 import { GoogleGenAI, Type, type Content, type FunctionDeclaration } from "@google/genai";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import crypto from "node:crypto";
 import express from "express";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import readline from "node:readline";
 import { pathToFileURL } from "node:url";
 import * as yaml from "js-yaml";
 import { WebSocketServer, WebSocket } from "ws";
@@ -67,6 +69,14 @@ interface ThreadRecord {
   updated_at: string;
 }
 
+interface ImageAttachment {
+  id: string;
+  mime_type: string;
+  data_url: string;
+  label?: string;
+  source?: "user_upload" | "playwright_screenshot";
+}
+
 interface MessageRecord {
   id: string;
   thread_id: string;
@@ -74,6 +84,7 @@ interface MessageRecord {
   content: string;
   tool_name?: string | null;
   tool_args?: unknown;
+  attachments?: ImageAttachment[];
   created_at: string;
 }
 
@@ -182,6 +193,184 @@ const AGENTS_DIR = path.resolve(process.cwd(), "agents");
 const MAX_EVENT_HOPS = 3;
 const STARTED_AT = Date.now();
 const AGENT_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,60}$/;
+const PLAYWRIGHT_MCP_ENABLED = process.env.JARVIS_PLAYWRIGHT_MCP === "true";
+const CHROMIUM_PROFILE_DIR = process.env.JARVIS_CHROMIUM_PROFILE || "./data/chromium-profile";
+
+const DATA_URL_RE = /^data:(image\/(?:png|jpeg|jpg|webp|gif));base64,([A-Za-z0-9+/=\s]+)$/;
+
+function parseImageDataUrl(dataUrl: string): { mimeType: string; base64: string } | null {
+  const match = dataUrl.trim().match(DATA_URL_RE);
+  if (!match) return null;
+  const rawMime = match[1].toLowerCase();
+  const mimeType = rawMime === "image/jpg" ? "image/jpeg" : rawMime;
+  const base64 = match[2].replace(/\s+/g, "");
+  if (!base64 || base64.length > 12_000_000) return null;
+  return { mimeType, base64 };
+}
+
+function sanitizeIncomingAttachments(raw: unknown): ImageAttachment[] {
+  if (!Array.isArray(raw)) return [];
+  const valid: ImageAttachment[] = [];
+  for (const item of raw.slice(0, 4)) {
+    if (!item || typeof item !== "object") continue;
+    const obj = item as Record<string, unknown>;
+    const dataUrl = typeof obj.data_url === "string" ? obj.data_url : "";
+    const parsed = parseImageDataUrl(dataUrl);
+    if (!parsed) continue;
+    valid.push({
+      id: typeof obj.id === "string" && obj.id.trim() ? obj.id.trim() : crypto.randomUUID(),
+      mime_type: parsed.mimeType,
+      data_url: `data:${parsed.mimeType};base64,${parsed.base64}`,
+      label: typeof obj.label === "string" ? obj.label.slice(0, 120) : undefined,
+      source: obj.source === "playwright_screenshot" ? "playwright_screenshot" : "user_upload",
+    });
+  }
+  return valid;
+}
+
+// ---------------------------------------------------------------------------
+// Persistent Playwright MCP Stdio Client (active when JARVIS_PLAYWRIGHT_MCP=true)
+// ---------------------------------------------------------------------------
+
+interface McpCallResponse {
+  text: string;
+  images: ImageAttachment[];
+  raw: unknown;
+}
+
+class PlaywrightMcpSession {
+  private child: ChildProcessWithoutNullStreams | null = null;
+  private pending = new Map<
+    number,
+    { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }
+  >();
+  private nextId = 1;
+  private initialized = false;
+  private starting: Promise<void> | null = null;
+
+  private async ensureReady(): Promise<void> {
+    if (this.child && !this.child.killed && this.initialized) return;
+    if (this.starting) return this.starting;
+
+    this.starting = (async () => {
+      this.dispose();
+      const child = spawn(
+        "npx",
+        ["-y", "@playwright/mcp@latest", "--user-data-dir", CHROMIUM_PROFILE_DIR],
+        { stdio: ["pipe", "pipe", "pipe"] }
+      );
+      this.child = child;
+
+      const rl = readline.createInterface({ input: child.stdout });
+      rl.on("line", (line) => {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith("{")) return;
+        try {
+          const msg = JSON.parse(trimmed) as { id?: number; result?: unknown; error?: { message?: string } };
+          if (typeof msg.id === "number" && this.pending.has(msg.id)) {
+            const entry = this.pending.get(msg.id)!;
+            this.pending.delete(msg.id);
+            clearTimeout(entry.timer);
+            if (msg.error) {
+              entry.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+            } else {
+              entry.resolve(msg.result);
+            }
+          }
+        } catch {
+          // ignore non-JSON stdout lines from npx
+        }
+      });
+
+      child.on("exit", () => {
+        this.initialized = false;
+        for (const [, entry] of this.pending) {
+          clearTimeout(entry.timer);
+          entry.reject(new Error("Playwright MCP process exited unexpectedly."));
+        }
+        this.pending.clear();
+        this.child = null;
+      });
+
+      await this.sendRequest("initialize", {
+        protocolVersion: "2024-11-05",
+        capabilities: {},
+        clientInfo: { name: "jarvis-server", version: "0.2.0" },
+      });
+      this.sendNotification("notifications/initialized", {});
+      this.initialized = true;
+    })();
+
+    try {
+      await this.starting;
+    } finally {
+      this.starting = null;
+    }
+  }
+
+  private sendNotification(method: string, params: unknown) {
+    if (!this.child) return;
+    this.child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method, params })}\n`);
+  }
+
+  private sendRequest(method: string, params: unknown, timeoutMs = 45000): Promise<unknown> {
+    if (!this.child) return Promise.reject(new Error("Playwright MCP process is not running."));
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`Playwright MCP request \`${method}\` timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
+      this.child!.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+    });
+  }
+
+  async callTool(name: string, args: Record<string, unknown>, label?: string): Promise<McpCallResponse> {
+    await this.ensureReady();
+    const raw = (await this.sendRequest("tools/call", { name, arguments: args })) as {
+      content?: Array<{ type?: string; text?: string; data?: string; mimeType?: string }>;
+      isError?: boolean;
+    };
+
+    const textParts: string[] = [];
+    const images: ImageAttachment[] = [];
+    for (const block of raw?.content ?? []) {
+      if (block.type === "text" && typeof block.text === "string") {
+        textParts.push(block.text);
+      } else if (block.type === "image" && typeof block.data === "string") {
+        const mime = block.mimeType || "image/png";
+        images.push({
+          id: crypto.randomUUID(),
+          mime_type: mime,
+          data_url: `data:${mime};base64,${block.data}`,
+          label: label || `${name} capture`,
+          source: "playwright_screenshot",
+        });
+      }
+    }
+
+    if (raw?.isError) {
+      throw new Error(textParts.join("\n") || `Playwright MCP tool \`${name}\` returned an error.`);
+    }
+
+    return { text: textParts.join("\n").trim(), images, raw };
+  }
+
+  dispose() {
+    if (this.child && !this.child.killed) {
+      try {
+        this.child.kill();
+      } catch {
+        // ignore
+      }
+    }
+    this.child = null;
+    this.initialized = false;
+  }
+}
+
+const playwrightMcp = new PlaywrightMcpSession();
 
 function createGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -286,9 +475,25 @@ const ALL_TOOL_DECLARATIONS: FunctionDeclaration[] = [
     },
   },
   {
+    name: "playwright_screenshot",
+    description:
+      "Navigate to a URL via Playwright MCP and capture a visual screenshot plus DOM accessibility snapshot so you can inspect form fields, errors, or UI state and ask clarifying questions before acting.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        url: { type: Type.STRING, description: "Target URL to navigate to and screenshot" },
+        full_page: {
+          type: Type.BOOLEAN,
+          description: "Capture full scrollable page screenshot (default true)",
+        },
+      },
+      required: ["url"],
+    },
+  },
+  {
     name: "playwright_submit_form",
     description:
-      "Mutating browser action via Playwright MCP to fill and submit a web form (e.g., timesheet). Gated by human approval.",
+      "Mutating browser action via Playwright MCP to fill and submit a web form (e.g., timesheet). Requires a live Playwright MCP browser connection and human approval. Never simulates submission.",
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -422,6 +627,7 @@ function declaredRisk(toolName: string): TrustTier {
     case "memory_search":
     case "get_workspace_digest":
     case "playwright_check_page":
+    case "playwright_screenshot":
     case "mcp_call_readonly":
       return "auto_run";
     case "docker_run_python":
@@ -452,14 +658,16 @@ const mcpIntegrations: McpIntegration[] = [
     id: "playwright",
     name: "Playwright Browser MCP",
     category: "Browser Automation",
-    description: "Persistent Chromium session for SSO/MFA portals and gated form submissions.",
+    description: "Persistent Chromium session for visual screenshots, SSO/MFA portals, and gated form submissions.",
     command: "npx",
-    args: ["-y", "@playwright/mcp@latest", "--user-data-dir", "./data/chromium-profile"],
+    args: ["-y", "@playwright/mcp@latest", "--user-data-dir", CHROMIUM_PROFILE_DIR],
     enabled: true,
-    status: "ready",
+    status: PLAYWRIGHT_MCP_ENABLED ? "connected" : "needs_config",
     last_checked_at: null,
-    health_detail: "Configured in jarvis.toml.example (preview mode active in cloud sandbox)",
-    env_vars: ["TIMESHEET_URL"],
+    health_detail: PLAYWRIGHT_MCP_ENABLED
+      ? `Live Playwright MCP enabled (${CHROMIUM_PROFILE_DIR})`
+      : "No live browser in cloud preview — attach screenshots in chat for Gemini Vision, or run locally with JARVIS_PLAYWRIGHT_MCP=true",
+    env_vars: ["JARVIS_PLAYWRIGHT_MCP", "TIMESHEET_URL"],
   },
   {
     id: "github",
@@ -695,7 +903,8 @@ function appendMessage(
   role: string,
   content: string,
   toolName?: string | null,
-  toolArgs?: unknown
+  toolArgs?: unknown,
+  attachments?: ImageAttachment[]
 ): MessageRecord {
   const msg: MessageRecord = {
     id: crypto.randomUUID(),
@@ -704,6 +913,7 @@ function appendMessage(
     content,
     tool_name: toolName ?? null,
     tool_args: toolArgs,
+    attachments: attachments && attachments.length > 0 ? attachments : undefined,
     created_at: nowIso(),
   };
   const list = messagesByThread.get(threadId) ?? [];
@@ -927,6 +1137,11 @@ function dispatchSubscribedAgents(
 // Tool Execution
 // ---------------------------------------------------------------------------
 
+interface ToolExecutionOutput {
+  data: unknown;
+  attachments?: ImageAttachment[];
+}
+
 async function executeTool(
   agent: AgentDefinition,
   threadId: string,
@@ -935,7 +1150,7 @@ async function executeTool(
   toolName: string,
   args: Record<string, unknown>,
   dryRun: boolean
-): Promise<unknown> {
+): Promise<ToolExecutionOutput> {
   switch (toolName) {
     case "github_list_recent_prs": {
       const configuredRepo = process.env.GITHUB_REVIEW_REPO?.trim();
@@ -994,7 +1209,7 @@ async function executeTool(
         });
       }
 
-      return { repo, open_prs, recent_commits };
+      return { data: { repo, open_prs, recent_commits } };
     }
 
     case "playwright_check_page": {
@@ -1009,42 +1224,197 @@ async function executeTool(
       weekStart.setDate(weekStart.getDate() - ((weekStart.getDay() + 6) % 7));
       const weekLabel = weekStart.toISOString().slice(0, 10);
 
+      if (PLAYWRIGHT_MCP_ENABLED) {
+        const nav = await playwrightMcp.callTool("browser_navigate", { url: targetUrl });
+        const snap = await playwrightMcp.callTool("browser_snapshot", {});
+        const combined = `${nav.text}\n${snap.text}`.toLowerCase();
+        const needsAuth =
+          combined.includes("sign in") ||
+          combined.includes("single sign-on") ||
+          combined.includes("sso") ||
+          combined.includes("two-factor") ||
+          combined.includes("mfa");
+        return {
+          data: {
+            url: targetUrl,
+            browser_mcp_connected: true,
+            status: needsAuth ? "waiting_for_auth" : "page_loaded",
+            week_starting: weekLabel,
+            snapshot_excerpt: snap.text.slice(0, 3500),
+          },
+          attachments: [...nav.images, ...snap.images],
+        };
+      }
+
       if (targetUrl.includes("example.com")) {
         return {
-          url: targetUrl,
-          status: "not_submitted",
-          week_starting: weekLabel,
-          hours_logged: 32,
-          expected_hours: 40,
-          note: "Playwright MCP preview mode reported current week pending so you can validate confirmation and the Approval Queue.",
+          data: {
+            url: targetUrl,
+            browser_mcp_connected: false,
+            simulated_preview: true,
+            status: "not_submitted",
+            week_starting: weekLabel,
+            note: "No live Playwright MCP browser is connected in this cloud preview (and TIMESHEET_URL is still the placeholder example.com). Ask the user to attach or paste a screenshot of their real timesheet page in chat for immediate Gemini Vision inspection, or run Jarvis locally with JARVIS_PLAYWRIGHT_MCP=true and TIMESHEET_URL configured.",
+          },
         };
       }
 
       try {
         const resp = await fetch(targetUrl, { method: "HEAD", redirect: "follow" });
         return {
-          url: targetUrl,
-          http_status: resp.status,
-          status: resp.status === 401 || resp.status === 403 ? "waiting_for_auth" : "not_submitted",
-          week_starting: weekLabel,
+          data: {
+            url: targetUrl,
+            browser_mcp_connected: false,
+            http_status: resp.status,
+            status: resp.status === 401 || resp.status === 403 ? "waiting_for_auth" : "unreachable_for_dom_inspection",
+            week_starting: weekLabel,
+            note: "Only an HTTP HEAD check ran because no live Playwright MCP browser is connected in this environment. Attach a screenshot in chat for visual inspection, or run locally with JARVIS_PLAYWRIGHT_MCP=true.",
+          },
         };
       } catch (err) {
         return {
-          url: targetUrl,
-          status: "waiting_for_auth",
-          error: err instanceof Error ? err.message : String(err),
+          data: {
+            url: targetUrl,
+            browser_mcp_connected: false,
+            status: "waiting_for_auth",
+            error: err instanceof Error ? err.message : String(err),
+          },
         };
       }
     }
 
-    case "playwright_submit_form": {
+    case "playwright_screenshot": {
+      const configuredUrl = process.env.TIMESHEET_URL?.trim();
+      const requestedUrl = typeof args.url === "string" ? args.url.trim() : "";
+      const targetUrl =
+        requestedUrl && requestedUrl !== "TIMESHEET_URL"
+          ? requestedUrl
+          : configuredUrl || "https://timesheet.example.com";
+      const fullPage = typeof args.full_page === "boolean" ? args.full_page : true;
+
+      if (!PLAYWRIGHT_MCP_ENABLED) {
+        return {
+          data: {
+            captured: false,
+            browser_mcp_connected: false,
+            url: targetUrl,
+            reason:
+              "Playwright MCP browser is not connected in this cloud preview environment. The user can paste or attach a screenshot of the page directly in chat for immediate Gemini Vision analysis, or run Jarvis locally with JARVIS_PLAYWRIGHT_MCP=true.",
+          },
+        };
+      }
+
+      const nav = await playwrightMcp.callTool("browser_navigate", { url: targetUrl });
+      const snap = await playwrightMcp.callTool("browser_snapshot", {});
+      const shot = await playwrightMcp.callTool(
+        "browser_take_screenshot",
+        { fullPage },
+        `Screenshot: ${targetUrl}`
+      );
+      const capturedImages = [...shot.images, ...nav.images, ...snap.images];
       return {
-        submitted: !dryRun,
-        dry_run: dryRun,
-        url: args.url ?? process.env.TIMESHEET_URL ?? "https://timesheet.example.com",
-        actions_applied: Array.isArray(args.actions) ? args.actions.length : 0,
-        actions: args.actions ?? [],
-        timestamp: nowIso(),
+        data: {
+          captured: capturedImages.length > 0,
+          browser_mcp_connected: true,
+          url: targetUrl,
+          image_count: capturedImages.length,
+          snapshot_excerpt: snap.text.slice(0, 3500),
+          note:
+            capturedImages.length > 0
+              ? "Screenshot captured and attached as visual input. Inspect all fields, warnings, and missing inputs before proposing any submission."
+              : "Navigated and captured DOM snapshot, but Playwright MCP did not return an image block.",
+        },
+        attachments: capturedImages,
+      };
+    }
+
+    case "playwright_submit_form": {
+      const configuredUrl = process.env.TIMESHEET_URL?.trim();
+      const requestedUrl = typeof args.url === "string" ? args.url.trim() : "";
+      const targetUrl =
+        requestedUrl && requestedUrl !== "TIMESHEET_URL"
+          ? requestedUrl
+          : configuredUrl || "https://timesheet.example.com";
+      const actions = Array.isArray(args.actions) ? args.actions : [];
+
+      if (dryRun) {
+        return {
+          data: {
+            submitted: false,
+            executed: false,
+            dry_run: true,
+            browser_mcp_connected: PLAYWRIGHT_MCP_ENABLED,
+            url: targetUrl,
+            planned_actions_count: actions.length,
+            planned_actions: actions,
+            note: "Dry-Run mode: no browser form submission was executed.",
+            timestamp: nowIso(),
+          },
+        };
+      }
+
+      // Strict non-simulation guard: NEVER fabricate submitted: true without a real Playwright MCP browser
+      if (!PLAYWRIGHT_MCP_ENABLED) {
+        return {
+          data: {
+            submitted: false,
+            executed: false,
+            simulated: false,
+            browser_mcp_connected: false,
+            url: targetUrl,
+            planned_actions_count: actions.length,
+            planned_actions: actions,
+            error:
+              "Form was NOT submitted because no live Playwright MCP browser is connected in this cloud preview environment. Run Jarvis locally with JARVIS_PLAYWRIGHT_MCP=true and TIMESHEET_URL pointing to your real portal (using your persistent Chromium SSO profile) to execute real submissions.",
+            timestamp: nowIso(),
+          },
+        };
+      }
+
+      await playwrightMcp.callTool("browser_navigate", { url: targetUrl });
+      const evalResult = await playwrightMcp.callTool("browser_evaluate", {
+        function: `() => {
+          const actions = ${JSON.stringify(actions)};
+          const applied = [];
+          for (const step of actions) {
+            const el = step.selector ? document.querySelector(step.selector) : null;
+            if (!el) {
+              applied.push({ ...step, ok: false, error: "Element not found" });
+              continue;
+            }
+            if (step.action === "fill") {
+              el.focus();
+              el.value = step.value ?? "";
+              el.dispatchEvent(new Event("input", { bubbles: true }));
+              el.dispatchEvent(new Event("change", { bubbles: true }));
+              applied.push({ ...step, ok: true });
+            } else if (step.action === "click" || step.action === "submit") {
+              el.click();
+              applied.push({ ...step, ok: true });
+            } else {
+              applied.push({ ...step, ok: false, error: "Unsupported action" });
+            }
+          }
+          return { applied, title: document.title, url: window.location.href };
+        }`,
+      });
+      const proofShot = await playwrightMcp.callTool(
+        "browser_take_screenshot",
+        { fullPage: true },
+        `Post-submit verification: ${targetUrl}`
+      );
+      return {
+        data: {
+          submitted: true,
+          executed: true,
+          browser_mcp_connected: true,
+          url: targetUrl,
+          actions_applied: actions.length,
+          evaluation_output: evalResult.text,
+          proof_screenshot_captured: proofShot.images.length > 0,
+          timestamp: nowIso(),
+        },
+        attachments: proofShot.images,
       };
     }
 
@@ -1053,10 +1423,12 @@ async function executeTool(
       const summary = String(args.summary ?? "");
       if (dryRun) {
         return {
-          delivered: false,
-          dry_run: true,
-          reason: "Simulated Teams post in Dry-Run mode (no external request sent).",
-          card: { title, summary },
+          data: {
+            delivered: false,
+            dry_run: true,
+            reason: "Simulated Teams post in Dry-Run mode (no external request sent).",
+            card: { title, summary },
+          },
         };
       }
 
@@ -1068,10 +1440,12 @@ async function executeTool(
       const isPlaceholder = !rawWebhook || rawWebhook.includes("your-webhook-url");
       if (isPlaceholder) {
         return {
-          delivered: false,
-          dry_run: true,
-          reason: "TEAMS_WEBHOOK_URL is not configured; approved payload logged cleanly.",
-          card: { title, summary },
+          data: {
+            delivered: false,
+            dry_run: true,
+            reason: "TEAMS_WEBHOOK_URL is not configured; approved payload logged cleanly.",
+            card: { title, summary },
+          },
         };
       }
 
@@ -1091,14 +1465,16 @@ async function executeTool(
         const text = await resp.text();
         throw new Error(`Teams webhook returned HTTP ${resp.status}: ${text.slice(0, 200)}`);
       }
-      return { delivered: true, status: resp.status, title };
+      return { data: { delivered: true, status: resp.status, title } };
     }
 
     case "docker_run_python": {
       return {
-        executed: false,
-        dry_run: dryRun,
-        reason: "Docker sandbox is not available inside the cloud preview container. Run locally with Docker Desktop enabled.",
+        data: {
+          executed: false,
+          dry_run: dryRun,
+          reason: "Docker sandbox is not available inside the cloud preview container. Run locally with Docker Desktop enabled.",
+        },
       };
     }
 
@@ -1107,16 +1483,18 @@ async function executeTool(
       const value = String(args.value ?? "").trim();
       if (!key) throw new Error("missing `key` parameter");
       if (dryRun) {
-        return { saved: false, dry_run: true, scope: agent.meta.id, key, value };
+        return { data: { saved: false, dry_run: true, scope: agent.meta.id, key, value } };
       }
       const saved = await upsertSemanticMemory(agent.meta.id, key, value);
       return {
-        saved: true,
-        id: saved.id,
-        scope: saved.scope,
-        key: saved.key,
-        embedded: Boolean(saved.embedding),
-        embedding_model: saved.embedding_model,
+        data: {
+          saved: true,
+          id: saved.id,
+          scope: saved.scope,
+          key: saved.key,
+          embedded: Boolean(saved.embedding),
+          embedding_model: saved.embedding_model,
+        },
       };
     }
 
@@ -1126,7 +1504,7 @@ async function executeTool(
       const scope = typeof args.scope === "string" && args.scope.trim() ? args.scope.trim() : undefined;
       const limit = typeof args.limit === "number" ? args.limit : 5;
       const matches = await searchSemanticMemory(query, scope, limit);
-      return { query, scope: scope ?? "all", count: matches.length, matches };
+      return { data: { query, scope: scope ?? "all", count: matches.length, matches } };
     }
 
     case "get_workspace_digest": {
@@ -1136,31 +1514,33 @@ async function executeTool(
         (r) => Date.parse(r.expires_at) > Date.now()
       );
       return {
-        generated_at: nowIso(),
-        loaded_agents: Array.from(agents.values()).map((a) => ({
-          id: a.meta.id,
-          name: a.meta.name,
-          triggers: a.meta.triggers,
-        })),
-        pending_approvals: pendingApprovals.map((a) => ({
-          id: a.id,
-          agent_id: a.agent_id,
-          tool_name: a.tool_name,
-          reason: a.reason,
-          created_at: a.created_at,
-        })),
-        active_standing_rules: activeRules.length,
-        recent_runs: runs.slice(0, limit).map((r) => ({
-          id: r.id,
-          agent_id: r.agent_id,
-          status: r.status,
-          trigger_source: r.trigger_source,
-          dry_run: r.dry_run,
-          steps_taken: r.steps_taken,
-          error: r.error,
-          started_at: r.started_at,
-        })),
-        recent_memory_count: memoryEntries.length,
+        data: {
+          generated_at: nowIso(),
+          loaded_agents: Array.from(agents.values()).map((a) => ({
+            id: a.meta.id,
+            name: a.meta.name,
+            triggers: a.meta.triggers,
+          })),
+          pending_approvals: pendingApprovals.map((a) => ({
+            id: a.id,
+            agent_id: a.agent_id,
+            tool_name: a.tool_name,
+            reason: a.reason,
+            created_at: a.created_at,
+          })),
+          active_standing_rules: activeRules.length,
+          recent_runs: runs.slice(0, limit).map((r) => ({
+            id: r.id,
+            agent_id: r.agent_id,
+            status: r.status,
+            trigger_source: r.trigger_source,
+            dry_run: r.dry_run,
+            steps_taken: r.steps_taken,
+            error: r.error,
+            started_at: r.started_at,
+          })),
+          recent_memory_count: memoryEntries.length,
+        },
       };
     }
 
@@ -1178,11 +1558,13 @@ async function executeTool(
       );
       const chainedAgents = dispatchSubscribedAgents(evt, runId, dryRun);
       return {
-        published: true,
-        event_id: evt.id,
-        topic,
-        hop_count: correlation.hop_count,
-        chained_agents: chainedAgents,
+        data: {
+          published: true,
+          event_id: evt.id,
+          topic,
+          hop_count: correlation.hop_count,
+          chained_agents: chainedAgents,
+        },
       };
     }
 
@@ -1208,7 +1590,7 @@ function buildSystemInstruction(agent: AgentDefinition, dryRun: boolean): string
     dryRun
       ? "MODE: DRY-RUN EVALUATION. Mutating tools are simulated without side effects so the user can safely test this runbook."
       : "MODE: LIVE EXECUTION.",
-    `Configured defaults: GITHUB_REVIEW_REPO=${process.env.GITHUB_REVIEW_REPO || "NReddy123/Jarvis"}, TIMESHEET_URL=${process.env.TIMESHEET_URL || "https://timesheet.example.com"}.`,
+    `Configured defaults: GITHUB_REVIEW_REPO=${process.env.GITHUB_REVIEW_REPO || "NReddy123/Jarvis"}, TIMESHEET_URL=${process.env.TIMESHEET_URL || "https://timesheet.example.com"}, PLAYWRIGHT_MCP_CONNECTED=${PLAYWRIGHT_MCP_ENABLED}.`,
     "",
     "## Recent Agent Memory",
     memBlock,
@@ -1216,25 +1598,51 @@ function buildSystemInstruction(agent: AgentDefinition, dryRun: boolean): string
     "## AGENT.md Runbook",
     agent.runbook,
     "",
-    "## Execution Guidelines",
+    "## Execution Guidelines & Vision Policy",
     "- Follow your runbook step-by-step using the provided function tools.",
+    "- You have native **Multimodal Vision**: whenever the user attaches or pastes a screenshot, or `playwright_screenshot` captures one, inspect all visible UI elements, form fields, filled/blank values, warnings, error messages, diffs, or logs.",
+    "- If a screenshot shows missing, ambiguous, or required fields (such as unlogged hours, blank project codes, unclear selections, or warning banners), clearly summarize what you see and ask the user targeted clarifying questions BEFORE proposing or submitting any form.",
+    "- **Strict Truthfulness**: NEVER claim a form was submitted, an external message was delivered, or a browser mutation succeeded unless the tool output explicitly returns `submitted: true`, `delivered: true`, or `executed: true`. If a tool returns `browser_mcp_connected: false` or `submitted: false`, honestly report that it was NOT executed and explain what is required.",
     "- Keep responses concise, structured, and actionable for the control-plane chat UI.",
     "- When calling a gated tool (e.g. teams_post_message or playwright_submit_form), call the tool directly so the Jarvis Policy Evaluator can pause it in the Approval Queue (or simulate it in Dry-Run mode).",
   ].join("\n");
+}
+
+function attachmentsToGeminiParts(attachments?: ImageAttachment[]): NonNullable<Content["parts"]> {
+  if (!attachments || attachments.length === 0) return [];
+  const parts: NonNullable<Content["parts"]> = [];
+  for (const att of attachments) {
+    const parsed = parseImageDataUrl(att.data_url);
+    if (!parsed) continue;
+    parts.push({
+      inlineData: {
+        mimeType: parsed.mimeType,
+        data: parsed.base64,
+      },
+    });
+  }
+  return parts;
 }
 
 function buildConversationContents(threadId: string): Content[] {
   const history = messagesByThread.get(threadId) ?? [];
   const contents: Content[] = [];
   for (const m of history.slice(-30)) {
+    const imageParts = attachmentsToGeminiParts(m.attachments);
     if (m.role === "user") {
-      contents.push({ role: "user", parts: [{ text: m.content }] });
+      contents.push({
+        role: "user",
+        parts: [{ text: m.content }, ...imageParts],
+      });
     } else if (m.role === "assistant") {
       contents.push({ role: "model", parts: [{ text: m.content }] });
     } else if (m.role === "tool") {
       contents.push({
         role: "user",
-        parts: [{ text: `[Tool result from ${m.tool_name ?? "tool"}]\n${m.content}` }],
+        parts: [
+          { text: `[Tool result from ${m.tool_name ?? "tool"}]\n${m.content}` },
+          ...imageParts,
+        ],
       });
     }
   }
@@ -1379,8 +1787,9 @@ async function executeRun(
           );
 
           let toolResultPayload: Record<string, unknown>;
+          let toolAttachments: ImageAttachment[] | undefined;
           try {
-            const result = await executeTool(
+            const outcome = await executeTool(
               agent,
               threadId,
               run.id,
@@ -1389,11 +1798,12 @@ async function executeRun(
               toolArgs,
               dryRun
             );
+            toolAttachments = outcome.attachments;
             toolResultPayload = {
               ok: true,
               dry_run: dryRun,
               standing_rule_applied: policy.kind === "allow" ? Boolean(policy.matched_rule_id) : false,
-              result,
+              result: outcome.data,
             };
           } catch (toolErr) {
             const errMsg = toolErr instanceof Error ? toolErr.message : String(toolErr);
@@ -1405,7 +1815,8 @@ async function executeRun(
             "tool",
             JSON.stringify(toolResultPayload, null, 2),
             dryRun ? `${toolName} [dry-run]` : toolName,
-            toolArgs
+            toolArgs,
+            toolAttachments
           );
 
           publishEvent(
@@ -1415,7 +1826,12 @@ async function executeRun(
             threadId,
             run.id,
             correlation,
-            { tool_name: toolName, ok: toolResultPayload.ok, dry_run: dryRun }
+            {
+              tool_name: toolName,
+              ok: toolResultPayload.ok,
+              dry_run: dryRun,
+              attachment_count: toolAttachments?.length ?? 0,
+            }
           );
           publishEvent(
             `thread.${threadId}.message`,
@@ -1434,6 +1850,10 @@ async function executeRun(
               response: toolResultPayload,
             },
           });
+          // Feed any tool-captured screenshots straight into Gemini's next multimodal turn
+          for (const imgPart of attachmentsToGeminiParts(toolAttachments)) {
+            responseParts.push(imgPart);
+          }
         }
 
         if (pausedForApproval) {
@@ -1526,7 +1946,7 @@ async function executeRun(
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: "2mb" }));
+  app.use(express.json({ limit: "15mb" }));
 
   // Health
   app.get("/api/health", (_req, res) => {
@@ -1690,7 +2110,12 @@ async function startServer() {
       return;
     }
 
-    const body = (req.body ?? {}) as { prompt?: string; thread_id?: string; dry_run?: boolean };
+    const body = (req.body ?? {}) as {
+      prompt?: string;
+      thread_id?: string;
+      dry_run?: boolean;
+      attachments?: unknown;
+    };
     const thread = body.thread_id
       ? threads.get(body.thread_id)
       : getOrCreateDefaultThread(agent);
@@ -1701,6 +2126,7 @@ async function startServer() {
     }
 
     const dryRun = Boolean(body.dry_run);
+    const attachments = sanitizeIncomingAttachments(body.attachments);
     const correlation = rootCorrelation();
     const triggerPrompt =
       body.prompt?.trim() ||
@@ -1709,7 +2135,10 @@ async function startServer() {
     const userMsg = appendMessage(
       thread.id,
       "user",
-      dryRun ? `[DRY RUN] ${triggerPrompt}` : triggerPrompt
+      dryRun ? `[DRY RUN] ${triggerPrompt}` : triggerPrompt,
+      null,
+      undefined,
+      attachments
     );
     publishEvent(
       `thread.${thread.id}.message`,
@@ -1803,16 +2232,19 @@ async function startServer() {
       return;
     }
 
-    const body = (req.body ?? {}) as { content?: string; dry_run?: boolean };
-    const content = String(body.content ?? "").trim();
-    if (!content) {
-      res.status(400).json({ error: "message content is required" });
+    const body = (req.body ?? {}) as { content?: string; dry_run?: boolean; attachments?: unknown };
+    const attachments = sanitizeIncomingAttachments(body.attachments);
+    const rawContent = String(body.content ?? "").trim();
+    const content =
+      rawContent || (attachments.length > 0 ? "Please inspect the attached screenshot." : "");
+    if (!content && attachments.length === 0) {
+      res.status(400).json({ error: "message content or image attachment is required" });
       return;
     }
 
     const dryRun = Boolean(body.dry_run);
     const correlation = rootCorrelation();
-    const msg = appendMessage(thread.id, "user", content);
+    const msg = appendMessage(thread.id, "user", content, null, undefined, attachments);
     publishEvent(
       `thread.${thread.id}.message`,
       "message_posted",
@@ -1901,8 +2333,9 @@ async function startServer() {
 
     if (agent && approved) {
       let summary: string;
+      let toolAttachments: ImageAttachment[] | undefined;
       try {
-        const result = await executeTool(
+        const outcome = await executeTool(
           agent,
           record.thread_id,
           record.run_id,
@@ -1911,8 +2344,16 @@ async function startServer() {
           (record.tool_args ?? {}) as Record<string, unknown>,
           false
         );
+        toolAttachments = outcome.attachments;
         const editNote = edited_args ? " (with edited arguments)" : "";
-        summary = `Approved tool \`${record.tool_name}\`${editNote} executed successfully:\n${JSON.stringify(result, null, 2)}`;
+        const dataObj =
+          outcome.data && typeof outcome.data === "object"
+            ? (outcome.data as Record<string, unknown>)
+            : null;
+        const wasNotSubmitted = dataObj && dataObj.submitted === false;
+        summary = wasNotSubmitted
+          ? `Approved tool \`${record.tool_name}\`${editNote} did NOT submit (no live browser connection):\n${JSON.stringify(outcome.data, null, 2)}`
+          : `Approved tool \`${record.tool_name}\`${editNote} executed successfully:\n${JSON.stringify(outcome.data, null, 2)}`;
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err);
         summary = `Approved tool \`${record.tool_name}\` failed: ${errMsg}`;
@@ -1923,7 +2364,8 @@ async function startServer() {
         "tool",
         summary,
         record.tool_name,
-        record.tool_args
+        record.tool_args,
+        toolAttachments
       );
       publishEvent(
         `thread.${record.thread_id}.message`,
@@ -2153,8 +2595,14 @@ async function startServer() {
           item.health_detail = "TEAMS_WEBHOOK_URL not set (will dry-run approved cards)";
         }
       } else if (item.id === "playwright") {
-        item.status = "ready";
-        item.health_detail = "Playwright MCP manifest verified (cloud preview responder active)";
+        if (PLAYWRIGHT_MCP_ENABLED) {
+          item.status = "connected";
+          item.health_detail = `Playwright MCP enabled (${CHROMIUM_PROFILE_DIR})`;
+        } else {
+          item.status = "needs_config";
+          item.health_detail =
+            "Cloud preview has no live Chromium browser. Attach screenshots in chat for Vision, or run locally with JARVIS_PLAYWRIGHT_MCP=true";
+        }
       } else {
         item.status = "needs_config";
         item.health_detail = `Configure ${item.env_vars.join(", ") || "local runtime"} to activate`;
