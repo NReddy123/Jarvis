@@ -2213,6 +2213,43 @@ async function startServer() {
     res.json(list);
   });
 
+  // Create a new chat thread for an agent
+  app.post("/api/threads", (req, res) => {
+    const body = (req.body ?? {}) as { agent_id?: string; title?: string };
+    const agentId = String(body.agent_id ?? "").trim();
+    const agent = agents.get(agentId);
+    if (!agent) {
+      res.status(404).json({ error: `agent \`${agentId}\` not found` });
+      return;
+    }
+
+    const existingCount = Array.from(threads.values()).filter(
+      (t) => t.agent_id === agent.meta.id
+    ).length;
+    const ts = nowIso();
+    const thread: ThreadRecord = {
+      id: crypto.randomUUID(),
+      agent_id: agent.meta.id,
+      title: body.title?.trim() || `${agent.meta.name} #${existingCount + 1}`,
+      status: "active",
+      created_at: ts,
+      updated_at: ts,
+    };
+    threads.set(thread.id, thread);
+    messagesByThread.set(thread.id, []);
+
+    publishEvent(
+      `thread.${thread.id}.created`,
+      "thread_created",
+      agent.meta.id,
+      thread.id,
+      null,
+      rootCorrelation(),
+      { thread }
+    );
+    res.status(201).json(thread);
+  });
+
   // List messages in a thread
   app.get("/api/threads/:id/messages", (req, res) => {
     const list = messagesByThread.get(req.params.id) ?? [];

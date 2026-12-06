@@ -23,6 +23,7 @@ interface ThreadChatProps {
   ) => Promise<void>;
   onTriggerAgent: (agentId: string, dryRun?: boolean) => Promise<void>;
   onDecideApproval: (approvalId: string, payload: ApprovalDecisionPayload) => Promise<void>;
+  onNewChat?: (agentId: string) => Promise<void>;
   splitMode?: boolean;
   isSecondaryPane?: boolean;
   allThreads?: ThreadRecord[];
@@ -77,6 +78,7 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
   onSendMessage,
   onTriggerAgent,
   onDecideApproval,
+  onNewChat,
   splitMode = false,
   isSecondaryPane = false,
   allThreads = [],
@@ -222,9 +224,26 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
                 </option>
               ))}
             </select>
-          ) : (
-            <h2>{thread.title}</h2>
-          )}
+          ) : (() => {
+              const agentThreads = allThreads.filter((t) => t.agent_id === thread.agent_id);
+              if (agentThreads.length > 1 && onChangeThread) {
+                return (
+                  <select
+                    className="split-thread-select"
+                    value={thread.id}
+                    onChange={(e) => onChangeThread(e.target.value)}
+                    aria-label="Switch chat window for this agent"
+                  >
+                    {agentThreads.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.title}
+                      </option>
+                    ))}
+                  </select>
+                );
+              }
+              return <h2>{thread.title}</h2>;
+            })()}
           <span className="muted">
             {thread.agent_id} · {messages.length} items · Vision ready
             {pendingApprovals.length > 0
@@ -234,6 +253,17 @@ export const ThreadChat: React.FC<ThreadChatProps> = ({
         </div>
 
         <div className="inline-actions">
+          {!isSecondaryPane && onNewChat && (
+            <button
+              type="button"
+              className="btn-ghost btn-xs"
+              title="Open a fresh chat window for this agent"
+              disabled={sending}
+              onClick={() => void onNewChat(thread.agent_id)}
+            >
+              + New Chat
+            </button>
+          )}
           {!isSecondaryPane && onToggleSplit && (
             <button
               type="button"

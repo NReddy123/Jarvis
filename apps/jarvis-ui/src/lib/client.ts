@@ -106,6 +106,13 @@ export class JarvisClient {
     return this.request("/api/threads");
   }
 
+  createThread(agentId: string, title?: string): Promise<ThreadRecord> {
+    return this.request("/api/threads", {
+      method: "POST",
+      body: JSON.stringify({ agent_id: agentId, title }),
+    });
+  }
+
   listMessages(threadId: string): Promise<MessageRecord[]> {
     return this.request(`/api/threads/${encodeURIComponent(threadId)}/messages`);
   }

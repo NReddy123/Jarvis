@@ -218,6 +218,14 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleNewChat = async (agentId: string) => {
+    const created = await jarvisClient.createThread(agentId);
+    await refreshAll();
+    setSelectedThreadId(created.id);
+    setMessages([]);
+    setActiveTab("chat");
+  };
+
   const handleTriggerAgent = async (agentId: string, dryRun = false) => {
     setSending(true);
     if (isMobile) setSidebarOpen(false);
@@ -431,6 +439,9 @@ export const App: React.FC = () => {
                 onSendMessage={handleSendMessage}
                 onTriggerAgent={handleTriggerAgent}
                 onDecideApproval={handleDecideApproval}
+                onNewChat={handleNewChat}
+                allThreads={threads}
+                onChangeThread={setSelectedThreadId}
                 splitMode={splitMode}
                 onToggleSplit={isMobile ? undefined : handleToggleSplit}
               />

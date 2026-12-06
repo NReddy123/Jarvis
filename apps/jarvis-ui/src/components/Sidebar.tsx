@@ -87,8 +87,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
   }, [agents, approvals, runs, filter]);
 
   const renderAgentCard = (agent: AgentSummary) => {
-    const thread = threads.find((t) => t.agent_id === agent.id);
-    const isSelected = thread?.id === selectedThreadId;
+    const agentThreads = threads.filter((t) => t.agent_id === agent.id);
+    const thread = agentThreads[0];
+    const isSelected = agentThreads.some((t) => t.id === selectedThreadId);
     const latestRun = runs.find((r) => r.agent_id === agent.id);
     const pendingCount = approvals.filter(
       (a) => a.agent_id === agent.id && a.status === "pending"
